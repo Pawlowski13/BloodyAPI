@@ -1,6 +1,26 @@
-# BloodyAPI (`bloody`)
+<div align="center">
+  <img src="assets/banner.svg" alt="BloodyAPI — A Sinatra-style HTTP API library for Blood" width="100%" />
 
-A small, Sinatra-style HTTP API library for **Blood** (`anomalyco/blood`), built on `pkg/http`.
+  <p>
+    <a href="https://github.com/Pawlowski13/BloodyAPI/actions/workflows/ci.yml">
+      <img src="https://github.com/Pawlowski13/BloodyAPI/actions/workflows/ci.yml/badge.svg" alt="CI" />
+    </a>
+    <a href="https://github.com/Pawlowski13/BloodyAPI/releases/tag/v0.2.0">
+      <img src="https://img.shields.io/badge/release-v0.2.0-crimson?style=flat" alt="Release v0.2.0" />
+    </a>
+    <a href="https://github.com/anomalyco/blood">
+      <img src="https://img.shields.io/badge/Blood-v0.0.25-8B001E?style=flat" alt="Blood v0.0.25" />
+    </a>
+    <a href="LICENSE">
+      <img src="https://img.shields.io/badge/license-MIT-blue?style=flat" alt="MIT License" />
+    </a>
+  </p>
+
+  <p>
+    <strong>BloodyAPI</strong> (<code>bloody</code>) — a small, Sinatra-style HTTP API library for
+    <a href="https://github.com/anomalyco/blood">Blood</a>, built on <code>pkg/http</code>.
+  </p>
+</div>
 
 ```text
 HTTP Request -> Router -> before hooks -> Handler (+ optional mut state) -> after hooks -> Response
@@ -68,6 +88,7 @@ GET /missing     -->   404 Not Found
 | [context.blood](context.blood) | `Context` — path params, query strings, headers, cookies, body |
 | [response.blood](response.blood) | 6 response helpers (`text`, `html`, `json`, `bytes`, `redirect`, `halt`) |
 | [pattern.blood](pattern.blood) | Translates `:id` and `*` into `pkg/http` router patterns + `decode_percent` |
+| [assets/logo.svg](assets/logo.svg) / [assets/banner.svg](assets/banner.svg) | Vector emblem and README hero banner |
 
 ## Commands
 

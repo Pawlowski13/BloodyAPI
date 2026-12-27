@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="../assets/logo.svg" alt="BloodyAPI Logo" width="84" />
+</p>
+
 # BloodyAPI Beginner's Guide
 
 Welcome! This guide teaches you how to build an HTTP API in **Blood** with **BloodyAPI** (`bloody`) from scratch — no prior Blood or Sinatra experience required.

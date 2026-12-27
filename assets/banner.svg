@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="240" viewBox="0 0 900 240" fill="none">
+  <defs>
+    <linearGradient id="cardBg" x1="0" y1="0" x2="900" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#140D11"/>
+      <stop offset="55%" stop-color="#12141C"/>
+      <stop offset="100%" stop-color="#1A0E14"/>
+    </linearGradient>
+    <radialGradient id="glowLeft" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(155 120) rotate(90) scale(130 170)">
+      <stop offset="0%" stop-color="#E11D48" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#E11D48" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="dropFill" x1="145" y1="44" x2="145" y2="194" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF4D5A"/>
+      <stop offset="55%" stop-color="#DC143C"/>
+      <stop offset="100%" stop-color="#8B001E"/>
+    </linearGradient>
+    <linearGradient id="titleGrad" x1="250" y1="60" x2="560" y2="130" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#FECDD3"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Card background -->
+  <rect x="4" y="4" width="892" height="232" rx="22" fill="url(#cardBg)" stroke="#3B1822" stroke-width="2"/>
+  <rect x="4" y="4" width="892" height="232" rx="22" fill="url(#glowLeft)"/>
+
+  <!-- Decorative subtle code/route pills on the right -->
+  <g opacity="0.22">
+    <rect x="650" y="38" width="204" height="30" rx="8" fill="#1F1620" stroke="#FF4D5A" stroke-width="1"/>
+    <text x="666" y="58" fill="#FDA4AF" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13">GET /hello/:name</text>
+
+    <rect x="684" y="80" width="170" height="30" rx="8" fill="#1F1620" stroke="#FF4D5A" stroke-width="1"/>
+    <text x="700" y="100" fill="#FDA4AF" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13">app.use_cors()</text>
+
+    <rect x="634" y="122" width="220" height="30" rx="8" fill="#1F1620" stroke="#FF4D5A" stroke-width="1"/>
+    <text x="650" y="142" fill="#FDA4AF" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13">StateApp.new&lt;Store&gt;()</text>
+
+    <rect x="698" y="164" width="156" height="30" rx="8" fill="#1F1620" stroke="#FF4D5A" stroke-width="1"/>
+    <text x="714" y="184" fill="#FDA4AF" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13">bloody.json(201)</text>
+  </g>
+
+  <!-- Emblem -->
+  <rect x="56" y="42" width="156" height="156" rx="36" fill="#191015" stroke="#4C1D29" stroke-width="2.5"/>
+  <path d="M134 58C134 58 92 108 92 136C92 160.3 110.8 180 134 180C157.2 180 176 160.3 176 136C176 108 134 58 134 58Z" fill="url(#dropFill)"/>
+  <path d="M130 72C118 90 103 114 103 134C103 146 108 157 116 164C110 154 109 143 111 129C114 111 124 89 130 72Z" fill="#FFFFFF" fill-opacity="0.28"/>
+  <path d="M130 116L117 152" stroke="#FFF5F6" stroke-width="8" stroke-linecap="round"/>
+  <circle cx="145" cy="125" r="5.2" fill="#FFF5F6"/>
+  <circle cx="145" cy="145" r="5.2" fill="#FFF5F6"/>
+
+  <!-- Wordmark & Tagline -->
+  <text x="244" y="108" fill="url(#titleGrad)" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="54" font-weight="800" letter-spacing="-1">BloodyAPI</text>
+  <rect x="512" y="74" width="84" height="30" rx="15" fill="#DC143C" fill-opacity="0.2" stroke="#FF4D5A" stroke-opacity="0.55" stroke-width="1.5"/>
+  <text x="554" y="94" text-anchor="middle" fill="#FDA4AF" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700">bloody</text>
+
+  <text x="246" y="144" fill="#D1D5DB" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="400">
+    A Sinatra-style HTTP API library for Blood
+  </text>
+  <text x="246" y="176" fill="#9CA3AF" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14">
+    routes · middleware · CORS · typed shared state · VM-safe tests
+  </text>
+</svg>
