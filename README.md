@@ -3,7 +3,7 @@
 A small, Sinatra-style HTTP API library for **Blood** (`anomalyco/blood`), built on `pkg/http`.
 
 ```text
-HTTP Request ---> App Router ---> Context (ctx) ---> Your Handler ---> Response
+HTTP Request -> Router -> before hooks -> Handler (+ optional mut state) -> after hooks -> Response
 ```
 
 ## Start Here
@@ -11,7 +11,8 @@ HTTP Request ---> App Router ---> Context (ctx) ---> Your Handler ---> Response
 | Who you are | Read this |
 |---|---|
 | **New to Blood or BloodyAPI** | [docs/GUIDE.md](docs/GUIDE.md) — step-by-step tutorial with request/response examples |
-| **Want a runnable server** | [examples/demo.blood](examples/demo.blood) — full working API (`blood run bloody.example.main`) |
+| **Stateless example server** | [examples/demo.blood](examples/demo.blood) — basic routing, JSON, scopes (`blood run bloody.example.main`) |
+| **Stateful CRUD example** | [examples/todos.blood](examples/todos.blood) — full Todo API with `StateApp`, `before`/`after`, and CORS (`blood run bloody.todos.main`) |
 | **AI agent or contributor** | [AGENTS.md](AGENTS.md) — architecture diagram, exact API tables, and compiler invariants |
 
 ## Install
@@ -29,6 +30,7 @@ namespace myapi
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
     provide { std.sys.Host } {
         let app = bloody.App.new()
+        app.use_cors()
 
         app.get("/hello/:name", { ctx =>
             let name = ctx.param("name") ?? "world"
@@ -41,7 +43,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
 ```
 
 ```text
-GET /hello/ada   -->   200 OK   "Hello, ada!"
+GET /hello/ada   -->   200 OK   "Hello, ada!"  (with Access-Control-Allow-Origin: *)
 GET /missing     -->   404 Not Found
 ```
 
@@ -49,16 +51,20 @@ GET /missing     -->   404 Not Found
 
 | Task | How | Details |
 |---|---|---|
-| Define routes | `app.get("/users/:id", { ctx => ... })?` (`.post`, `.put`, `.patch`, `.delete`, `.scope`) | [GUIDE: Routes & Scopes](docs/GUIDE.md#step-2-url-parameters) |
-| Read request | `ctx.param("id")`, `ctx.query_u64("page")`, `ctx.header(...)`, `ctx.json<T>()?` | [GUIDE: Requests](docs/GUIDE.md#step-3-query-strings) |
+| Define routes | `app.get("/users/:id", { ctx => ... })?` (`.post`, `.put`, `.patch`, `.delete`, `.scope`) | [GUIDE: URL Parameters](docs/GUIDE.md#step-2-url-parameters) |
+| Read request | `ctx.param("id")`, `ctx.query_u64("page")`, `ctx.header(...)`, `ctx.json<T>()?` | [GUIDE: Query Strings](docs/GUIDE.md#step-3-query-strings) |
 | Send response | `bloody.text`, `html`, `json`, `bytes`, `redirect`, `halt` | [GUIDE: Responses](docs/GUIDE.md#step-8-all-6-response-helpers) |
-| Test in memory | `let srv = app.compile()?` then `srv.get("/hello/ada")` | [GUIDE: Testing](docs/GUIDE.md#step-9-testing-without-a-server) |
+| Middleware & CORS | `app.before(...)`, `app.after(...)`, `app.use_cors()` (all scope-aware) | [GUIDE: Middleware](docs/GUIDE.md#step-9-middleware-and-cors) |
+| Shared mutable state | `let app = bloody.StateApp.new<Store>()` + `bloody.serve_state(move app, init, 8080)?` | [GUIDE: Shared State](docs/GUIDE.md#step-10-shared-mutable-state) |
+| Test in memory | `let srv = app.compile()?` (or `app.compile(init)?`) then `srv.get("/hello/ada")` | [GUIDE: Testing](docs/GUIDE.md#step-11-testing-without-a-server) |
 
 ## Project Layout
 
 | File | Role |
 |---|---|
-| [app.blood](app.blood) | `App`, route verbs, `scope`, `CompiledApp`, `App.Layer`, `serve` |
+| [app.blood](app.blood) | Stateless `App`, route verbs, `scope`, `before`/`after`/`use_cors`, `CompiledApp`, `App.Layer`, `serve` |
+| [state.blood](state.blood) | Stateful `StateApp<S>`, `CompiledStateApp<S>` (`http.Handler`), `serve_state`/`serve_state_with` |
+| [middleware.blood](middleware.blood) | Scope prefix matching (`path_matches_prefix`) and built-in CORS hooks |
 | [context.blood](context.blood) | `Context` — path params, query strings, headers, cookies, body |
 | [response.blood](response.blood) | 6 response helpers (`text`, `html`, `json`, `bytes`, `redirect`, `halt`) |
 | [pattern.blood](pattern.blood) | Translates `:id` and `*` into `pkg/http` router patterns + `decode_percent` |
@@ -69,6 +75,7 @@ GET /missing     -->   404 Not Found
 blood check                    # typecheck & ownership check
 blood test --engine vm         # run tests without Clang
 blood test                     # run all tests natively (requires Clang 16+)
-blood lint                     # soundness & style lints
-blood run bloody.example.main  # start the example server on :8080
+blood lint                     # soundness & naming lints
+blood run bloody.example.main  # start the stateless demo server on :8080
+blood run bloody.todos.main    # start the stateful CRUD Todo server on :8080
 ```

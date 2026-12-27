@@ -14,33 +14,35 @@ Welcome! This guide teaches you how to build an HTTP API in **Blood** with **Blo
 - [Step 6: Grouping Routes with `scope`](#step-6-grouping-routes-with-scope)
 - [Step 7: Custom 404 and 405 Handlers](#step-7-custom-404-and-405-handlers)
 - [Step 8: All 6 Response Helpers](#step-8-all-6-response-helpers)
-- [Step 9: Testing Without a Server](#step-9-testing-without-a-server)
+- [Step 9: Middleware and CORS](#step-9-middleware-and-cors)
+- [Step 10: Shared Mutable State](#step-10-shared-mutable-state)
+- [Step 11: Testing Without a Server](#step-11-testing-without-a-server)
 - [Troubleshooting](#troubleshooting)
 
 ---
 
 ## How BloodyAPI Works
 
-Every HTTP request follows four simple steps:
+Every HTTP request follows one predictable pipeline:
 
 ```text
-  Incoming Request               App Router                  Your Handler
-  +-------------------------+    +----------------------+    +-------------------------+
-  | GET /users/42?mode=full | -> | matches /users/:id   | -> | { ctx =>                |
-  +-------------------------+    | builds Context (ctx) |    |   ctx.param_u64("id")   |
-                                 +----------------------+    |   ctx.query("mode")     |
-                                                             |   bloody.text("...")    |
-                                                             | }                       |
-                                                             +------------+------------+
-                                                                          |
-                                                                          v
-                                                             +-------------------------+
-                                                             | HTTP Response (200 OK)  |
-                                                             +-------------------------+
+  Incoming Request            App Router                Middleware & Handler
+  +-----------------------+   +---------------------+   +----------------------------+
+  | GET /users/42?a=true  |-->| matches /users/:id  |-->| 1. matching `before` hooks |
+  +-----------------------+   | builds Context(ctx) |   |    (may stop early, e.g.   |
+                              +---------------------+   |     401 or CORS 204)       |
+                                                        | 2. route handler (or 404)  |
+                                                        | 3. matching `after` hooks  |
+                                                        +-------------+--------------+
+                                                                      |
+                                                                      v
+                                                        +----------------------------+
+                                                        | HTTP Response (200 OK)     |
+                                                        +----------------------------+
 ```
 
-You only need 3 concepts:
-1. **`App`** — holds your routes (`app.get`, `app.post`, ...).
+You only need 3 core building blocks:
+1. **`App`** (or **`StateApp<S>`** when routes share mutable state) — holds your routes and middleware.
 2. **`Context` (`ctx`)** — lets you read URL params, query strings, headers, and request bodies.
 3. **Response helpers** — 6 functions (`text`, `html`, `json`, `bytes`, `redirect`, `halt`).
 
@@ -60,7 +62,7 @@ If you are brand new to Blood, keep this cheat table handy while reading the exa
 | `"$x"` / `"${e}"` | Insert a variable or expression into a string | `"Hello, $name (${1 + 1})"` |
 
 > [!IMPORTANT]
-> Route handlers (`{ ctx => ... }`) are stored as plain function pointers in Blood, so they **cannot read local variables defined outside the `{ ... }` block**. Keep each handler self-contained using `ctx`.
+> Route handlers (`{ ctx => ... }`) are stored as plain function pointers in Blood, so they **cannot read local variables defined outside the `{ ... }` block**. Need shared state (like a list of todos or a counter)? Use `bloody.StateApp<MyStore>` in [Step 10](#step-10-shared-mutable-state) — BloodyAPI passes `mut state` straight into every handler for you!
 
 ---
 
@@ -332,11 +334,101 @@ Every response helper uses sensible defaults so the common case stays short:
 
 ---
 
-## Step 9: Testing Without a Server
+## Step 9: Middleware and CORS
 
-Compile your app once with `app.compile()?` and send requests directly in memory — no open ports, no `curl`, and fast enough to run under Blood's VM:
+Run logic **before** or **after** routes without repeating yourself:
+
+- **`app.before { ctx => ... }`**: return `.None` to keep going, or `.Some(response)` to stop early (like a `401` auth check).
+- **`app.after { ctx, move resp => ... }`**: modify every outgoing response (even 401/404/405), e.g. to attach security or tracing headers.
+- **`app.use_cors()`**: one-line CORS setup (handles `OPTIONS` preflight with `204` and adds `Access-Control-Allow-Origin: *`).
+
+All three automatically respect `app.scope(...)` — hooks registered inside `app.scope("/api")` only run for paths under `/api` (and never falsely match `/apiv2`):
 
 ```blood
+app.use_cors()
+
+app.after { _ctx, move resp =>
+    resp.with_header("X-Powered-By", "BloodyAPI")
+}
+
+app.scope("/api") { mut api =>
+    // Only protects `/api` and `/api/...`
+    api.before { ctx =>
+        if ctx.bearer() == .Some("secret") {
+            .None
+        } else {
+            .Some(bloody.halt(401, "unauthorized"))
+        }
+    }
+
+    api.get("/secret", { _ => bloody.text("top secret") })?
+}?
+```
+
+```text
+GET /api/secret                           -->  401 Unauthorized  "unauthorized"  (+ X-Powered-By + CORS)
+GET /api/secret  Authorization: Bearer secret  -->  200 OK       "top secret"    (+ X-Powered-By + CORS)
+OPTIONS /api/secret                       -->  204 No Content    (CORS preflight handled automatically)
+```
+
+---
+
+## Step 10: Shared Mutable State
+
+Real APIs need to keep data between requests (an in-memory store, counters, caches, config). Use **`bloody.StateApp.new<MyState>()`** — every route and middleware hook receives `mut state` automatically with **zero mutex boilerplate**:
+
+```blood
+@derive(std.Json)
+struct Todo { id: u64, title: str }
+
+@derive(std.Json)
+struct CreateTodo { title: str }
+
+struct TodoStore {
+    items: Vec<Todo> = []
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host } {
+        let app = bloody.StateApp.new<TodoStore>()
+        app.use_cors()
+
+        app.get("/todos", { _ctx, mut store =>
+            bloody.json(store.items)
+        })?
+
+        app.post("/todos", { ctx, mut store =>
+            let draft = try {
+                ctx.json<CreateTodo>()?
+            } catch {
+                std.json.Bad { .. } => return bloody.halt(422, "invalid json")
+            }
+            let todo = Todo { id: store.items.len() + 1, title: draft.title }
+            store.items.push(todo.clone())
+            bloody.json(todo, 201)
+        })?
+
+        bloody.serve_state(move app, TodoStore {}, 8080)?
+    }
+}
+```
+
+```text
+POST /todos  {"title":"buy milk"}  -->  201 Created  {"id":1,"title":"buy milk"}
+GET  /todos                        -->  200 OK       [{"id":1,"title":"buy milk"}]
+```
+
+> [!TIP]
+> See [examples/todos.blood](../examples/todos.blood) for a complete runnable CRUD Todo server with `GET`, `POST`, `PATCH`, `DELETE`, `before`/`after` request counting, and CORS!
+
+---
+
+## Step 11: Testing Without a Server
+
+Compile your app once and send requests directly in memory — no open ports, no `curl`, and fast enough to run under Blood's VM:
+
+```blood
+// Stateless app test:
 test "greets the user by name" {
     let app = bloody.App.new()
     app.get("/hello/:name", { ctx =>
@@ -348,9 +440,16 @@ test "greets the user by name" {
     let resp = srv.get("/hello/ada")
     assert resp.status == 200
 }
+
+// Stateful app test (state persists across calls, inspect with `srv.state()`):
+test "creates and reads back a todo" {
+    let srv = bloody.todos.build_app()?.compile(bloody.todos.TodoStore.new())?
+    assert srv.post("/todos", r#"{"title":"learn blood"}"#).status == 201
+    assert srv.state().items.len() == 1
+}
 ```
 
-| Test helper on `CompiledApp` | Purpose |
+| Test helper on `CompiledApp` / `CompiledStateApp<S>` | Purpose |
 |---|---|
 | `srv.get(target, headers = "")` | Send a `GET` request |
 | `srv.post(target, body = "", headers = "")` | Send a `POST` request |
@@ -358,6 +457,7 @@ test "greets the user by name" {
 | `srv.patch(target, body = "", headers = "")` | Send a `PATCH` request |
 | `srv.delete(target, headers = "")` | Send a `DELETE` request |
 | `srv.call(method, target, headers = "", body = "")` | Send any `http.Method` (e.g. `.Head`, `.Options`) |
+| `srv.state()` / `srv.into_state()` | Inspect or extract `S` (`CompiledStateApp<S>` only) |
 
 Run your checks and tests:
 
@@ -373,8 +473,8 @@ blood test                # run all tests natively (needs Clang 16+)
 
 | Symptom / Error | Why it happens | Fix |
 |---|---|---|
-| Cannot capture outer variable in `{ ctx => ... }` | Stored `fn(Context) -> http.Response` pointers cannot capture local variables | Keep handlers self-contained with `ctx`, or use Blood's `@derive(http.Api)` for stateful services |
+| Cannot capture outer variable in `{ ctx => ... }` | Stored `fn(...)` pointers cannot capture local variables | Put shared data in a struct and use `bloody.StateApp.new<MyState>()` (Step 10) |
 | `unhandled_failure` on `app.get(...)` | Route registration can fail with `http.RouteConflict` | Add `?` at the end: `app.get("/path", ...)?` |
 | Syntax error on `let mut app = ...` | In Blood, `let` bindings are already mutable | Write `let app = bloody.App.new()` |
-| Server only reachable from `localhost` | `bloody.serve` binds `127.0.0.1` by default | Use `bloody.serve_with(move app, 8080, http.ServeOptions { addr: http.ANY_ADDR }, { _ => .Continue })?` |
-| Want to see a full app | — | Check [examples/demo.blood](../examples/demo.blood) and [bloody_tests.blood](../bloody_tests.blood) |
+| Server only reachable from `localhost` | `serve` / `serve_state` bind `127.0.0.1` by default | Pass `http.ServeOptions { addr: http.ANY_ADDR }` to `serve_with` or `serve_state_with` |
+| Want full working examples | — | Read [examples/demo.blood](../examples/demo.blood), [examples/todos.blood](../examples/todos.blood), and [bloody_tests.blood](../bloody_tests.blood) |

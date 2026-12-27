@@ -1,0 +1,58 @@
+/// Shared middleware helpers: scope prefix matching and CORS defaults.
+namespace bloody
+
+priv const CORS_ALLOW_METHODS: str = "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS"
+priv const CORS_ALLOW_HEADERS: str = "Content-Type, Authorization"
+
+/// Returns `true` when `path` falls under `prefix`.
+///
+/// Examples:
+/// - `path_matches_prefix("/anything", "")` -> `true` (global hook)
+/// - `path_matches_prefix("/api", "/api")` -> `true`
+/// - `path_matches_prefix("/api/users", "/api")` -> `true`
+/// - `path_matches_prefix("/apiv2", "/api")` -> `false` (respects segment boundary)
+priv fn path_matches_prefix(path: str, prefix: str) -> bool {
+    if prefix.is_empty() || prefix == "/" {
+        return true
+    }
+    let plen = prefix.len()
+    while plen > 1 && prefix.byte(plen - 1) == '/' {
+        plen -= 1
+    }
+    if path.len() < plen {
+        return false
+    }
+    let base = prefix[0..plen]
+    if !path.starts_with(base) {
+        return false
+    }
+    path.len() == plen || path.byte(plen) == '/'
+}
+
+/// Attaches permissive CORS response headers (`Access-Control-Allow-Origin: *`) when absent.
+priv fn apply_cors_headers(move resp: http.Response) -> http.Response {
+    if resp.header("Access-Control-Allow-Origin").is_some() {
+        resp
+    } else {
+        resp.with_header("Access-Control-Allow-Origin", "*")
+    }
+}
+
+/// Built-in `before` hook that answers browser CORS preflight (`OPTIONS`) requests with `204`.
+pub fn cors_preflight(ctx: Context) -> Option<http.Response> {
+    if ctx.method is .Options {
+        .Some(
+            halt(204)
+                .with_header("Access-Control-Allow-Origin", "*")
+                .with_header("Access-Control-Allow-Methods", CORS_ALLOW_METHODS)
+                .with_header("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS)
+        )
+    } else {
+        .None
+    }
+}
+
+/// Built-in `after` hook that attaches `Access-Control-Allow-Origin: *` to every response.
+pub fn cors_headers(_ctx: Context, move resp: http.Response) -> http.Response {
+    apply_cors_headers(move resp)
+}

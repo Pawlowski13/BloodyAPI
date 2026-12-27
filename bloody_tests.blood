@@ -302,6 +302,7 @@ test "example demo app works end to end" {
 
 test "App.Layer integrates with pkg/http http.call (native)" {
     let app = App.new()
+    app.use_cors()
     app.get("/hello/:name", { ctx =>
         let who = ctx.param("name") ?? "world"
         let loud = ctx.query_bool("loud") ?? false
@@ -309,8 +310,190 @@ test "App.Layer integrates with pkg/http http.call (native)" {
     })?
 
     provide { App.Layer(move app) } {
-        assert body_str(http.call(.Get, "/hello/sinatra")) == "hello sinatra"
+        let r1 = http.call(.Get, "/hello/sinatra")
+        assert body_str(r1) == "hello sinatra"
+        assert r1.header("Access-Control-Allow-Origin") == .Some("*")
+
         assert body_str(http.call(.Get, "/hello/blood?loud=true")) == "HELLO blood!"
         assert http.call(.Get, "/unknown").status == 404
+
+        let r_opt = http.call(.Options, "/hello/sinatra")
+        assert r_opt.status == 204
+        assert r_opt.header("Access-Control-Allow-Methods").is_some()
     }
+}
+
+test "before and after middleware respect scopes, short-circuit, and run on errors" {
+    let app = App.new()
+    app.after { _ctx, move resp =>
+        resp.with_header("X-Global", "yes")
+    }
+    app.get("/public", { _ => text("open") })?
+    app.get("/apiv2", { _ => text("v2") })?
+
+    app.scope("/api") { mut api =>
+        api.before { ctx =>
+            if ctx.bearer() == .Some("secret") {
+                .None
+            } else {
+                .Some(halt(401, "unauthorized"))
+            }
+        }
+        api.after { _ctx, move resp =>
+            resp.with_header("X-Scoped", "api")
+        }
+        api.get("/data", { _ => text("secret-data") })?
+    }?
+
+    let srv = app.compile()?
+
+    // Public route skips `/api` before/after hooks, still runs global after hook.
+    let r_pub = srv.get("/public")
+    assert r_pub.status == 200
+    assert body_str(r_pub) == "open"
+    assert r_pub.header("X-Global") == .Some("yes")
+    assert r_pub.header("X-Scoped") == .None
+
+    // `/apiv2` must NOT match `/api` scope prefix.
+    let r_v2 = srv.get("/apiv2")
+    assert r_v2.status == 200
+    assert r_v2.header("X-Scoped") == .None
+
+    // `/api/data` without token is short-circuited by `before` -> 401, and `after` still runs.
+    let r_unauth = srv.get("/api/data")
+    assert r_unauth.status == 401
+    assert body_str(r_unauth) == "unauthorized"
+    assert r_unauth.header("X-Global") == .Some("yes")
+    assert r_unauth.header("X-Scoped") == .Some("api")
+
+    // `/api/data` with valid Bearer token passes `before` -> 200.
+    let r_ok = srv.get("/api/data", "Authorization: Bearer secret\r\n")
+    assert r_ok.status == 200
+    assert body_str(r_ok) == "secret-data"
+    assert r_ok.header("X-Scoped") == .Some("api")
+
+    // 404 still gets global `after` header.
+    let r_404 = srv.get("/missing")
+    assert r_404.status == 404
+    assert r_404.header("X-Global") == .Some("yes")
+}
+
+test "use_cors handles OPTIONS preflight and sets CORS headers" {
+    let app = App.new()
+    app.use_cors()
+    app.post("/submit", { _ => text("saved", 201) })?
+
+    let srv = app.compile()?
+
+    // OPTIONS preflight works even without an explicit `app.options("/submit", ...)`.
+    let r_pre = srv.call(.Options, "/submit")
+    assert r_pre.status == 204
+    assert r_pre.header("Access-Control-Allow-Origin") == .Some("*")
+    assert r_pre.header("Access-Control-Allow-Methods").is_some()
+    assert r_pre.header("Access-Control-Allow-Headers").is_some()
+
+    // Normal POST response gets `Access-Control-Allow-Origin: *`.
+    let r_post = srv.post("/submit", "hi")
+    assert r_post.status == 201
+    assert r_post.header("Access-Control-Allow-Origin") == .Some("*")
+}
+
+@derive(Copy)
+priv struct CounterState {
+    priv hits: u64 = 0
+    priv blocked: u64 = 0
+}
+
+test "StateApp mutates shared state across routes, middleware, and fallbacks" {
+    let app = StateApp.new<CounterState>()
+    app.use_cors()
+    app.before { ctx, mut st =>
+        if ctx.path == "/blocked" {
+            st.blocked += 1
+            return .Some(halt(403, "blocked"))
+        }
+        .None
+    }
+    app.after { _ctx, mut st, move resp =>
+        resp.with_header("X-Hits", "${st.hits}")
+    }
+    app.post("/hit", { _ctx, mut st =>
+        st.hits += 1
+        text("hits=${st.hits}")
+    })?
+    app.get("/stats", { _ctx, mut st =>
+        text("hits=${st.hits},blocked=${st.blocked}")
+    })?
+    app.not_found { ctx, mut st =>
+        halt(404, "missing:${ctx.path}:hits=${st.hits}")
+    }
+
+    let srv = app.compile(CounterState {})?
+
+    let r1 = srv.post("/hit")
+    assert r1.status == 200
+    assert body_str(r1) == "hits=1"
+    assert r1.header("X-Hits") == .Some("1")
+    assert r1.header("Access-Control-Allow-Origin") == .Some("*")
+
+    let r2 = srv.post("/hit")
+    assert body_str(r2) == "hits=2"
+
+    let r_blk = srv.get("/blocked")
+    assert r_blk.status == 403
+
+    let r_stats = srv.get("/stats")
+    assert body_str(r_stats) == "hits=2,blocked=1"
+
+    let r_404 = srv.get("/nope")
+    assert r_404.status == 404
+    assert body_str(r_404) == "missing:/nope:hits=2"
+
+    // Direct state inspection works in tests.
+    assert srv.state().hits == 2
+    assert srv.state().blocked == 1
+    let final_state = srv.into_state()
+    assert final_state.hits == 2
+}
+
+test "stateful todo example supports full CRUD lifecycle" {
+    let srv = bloody.todos.build_app()?.compile(bloody.todos.TodoStore.new())?
+
+    // Initially empty list
+    let r_empty = srv.get("/todos")
+    assert r_empty.status == 200
+    assert body_str(r_empty) == "[]"
+    assert r_empty.header("X-Request-Count") == .Some("1")
+    assert r_empty.header("Access-Control-Allow-Origin") == .Some("*")
+
+    // Create two todos
+    let r_c1 = srv.post("/todos", r#"{"title":"buy milk"}"#)
+    assert r_c1.status == 201
+    let t1 = std.json.decode<bloody.todos.Todo>(body_str(r_c1))?
+    assert t1 == bloody.todos.Todo { id: 1, title: "buy milk", done: false }
+
+    let r_c2 = srv.post("/todos", r#"{"title":"write blood"}"#)
+    assert r_c2.status == 201
+    let t2 = std.json.decode<bloody.todos.Todo>(body_str(r_c2))?
+    assert t2 == bloody.todos.Todo { id: 2, title: "write blood", done: false }
+
+    // Fetch one todo
+    let r_get1 = srv.get("/todos/1")
+    assert r_get1.status == 200
+    assert std.json.decode<bloody.todos.Todo>(body_str(r_get1))? == t1
+
+    // Toggle done via PATCH
+    let r_patch = srv.patch("/todos/1")
+    assert r_patch.status == 200
+    let t1_done = std.json.decode<bloody.todos.Todo>(body_str(r_patch))?
+    assert t1_done.done == true
+
+    // Delete todo #1
+    let r_del = srv.delete("/todos/1")
+    assert r_del.status == 204
+    assert srv.get("/todos/1").status == 404
+
+    // Only todo #2 remains in state
+    assert srv.state().items.len() == 1
+    assert srv.state().items[0].id == 2
 }

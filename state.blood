@@ -1,0 +1,412 @@
+/// Sinatra-style HTTP application with typed mutable shared state (`StateApp<S>`).
+///
+/// Every route handler and middleware hook receives `(ctx: Context, mut state: S)` so you can
+/// read or mutate shared state (in-memory stores, counters, caches, config) without touching
+/// mutexes or `Shared<T>`.
+///
+/// Quick start:
+/// ```blood
+/// struct Store { count: u64 }
+///
+/// let app = bloody.StateApp.new<Store>()
+/// app.post("/hit", { _ctx, mut s =>
+///     s.count += 1
+///     bloody.text("hits: ${s.count}")
+/// })?
+/// bloody.serve_state(move app, Store { count: 0 }, 8080)?
+/// ```
+namespace bloody
+
+priv struct StateRoute<S: Storable> {
+    priv id: u32
+    priv method: http.Method
+    priv source_pattern: str
+    priv router_pattern: str
+    priv param_names: Vec<str>
+    priv handler: fn(Context, mut S) -> http.Response
+}
+
+priv struct StateBeforeHook<S: Storable> {
+    priv prefix: str
+    priv hook: fn(Context, mut S) -> Option<http.Response>
+}
+
+priv struct StateAfterHook<S: Storable> {
+    priv prefix: str
+    priv hook: fn(Context, mut S, move http.Response) -> http.Response
+}
+
+// === 1. StateApp & Route Registration ===
+
+/// Sinatra-style HTTP application carrying typed mutable shared state `S`.
+pub struct StateApp<S: Storable> {
+    priv routes: Vec<StateRoute<S>>
+    priv before_hooks: Vec<StateBeforeHook<S>>
+    priv after_hooks: Vec<StateAfterHook<S>>
+    priv prefix: str
+    priv on_not_found: Option<fn(Context, mut S) -> http.Response>
+    priv on_method_not_allowed: Option<fn(Context, mut S, str) -> http.Response>
+}
+
+/// Creates a fresh, empty stateful app for state type `S`.
+pub fn StateApp.new<S: Storable>() -> StateApp<S> {
+    StateApp {
+        routes: [],
+        before_hooks: [],
+        after_hooks: [],
+        prefix: "",
+        on_not_found: .None,
+        on_method_not_allowed: .None,
+    }
+}
+
+/// Returns how many routes have been registered.
+pub fn StateApp.len<S: Storable>(app: StateApp<S>) -> u64 {
+    app.routes.len()
+}
+
+/// Registers a route for any `http.Method` and pattern.
+pub fn StateApp.route<S: Storable>(
+    mut app: StateApp<S>,
+    method: http.Method,
+    pattern: str,
+    handler: fn(Context, mut S) -> http.Response,
+) fails { http.RouteConflict } {
+    let full = join_pattern(app.prefix, pattern)
+    let id_u64 = app.routes.len()
+    let compiled = compile_pattern(full, id_u64)?
+    app.routes.push(StateRoute {
+        id: id_u64.to_u32(),
+        method,
+        source_pattern: compiled.source,
+        router_pattern: compiled.router_pattern,
+        param_names: compiled.param_names,
+        handler,
+    })
+}
+
+/// Registers a `GET` route (automatically answers `HEAD` too).
+pub fn StateApp.get<S: Storable>(mut app: StateApp<S>, pattern: str, handler: fn(Context, mut S) -> http.Response) fails { http.RouteConflict } {
+    app.route(.Get, pattern, handler)?
+}
+
+/// Registers a `POST` route.
+pub fn StateApp.post<S: Storable>(mut app: StateApp<S>, pattern: str, handler: fn(Context, mut S) -> http.Response) fails { http.RouteConflict } {
+    app.route(.Post, pattern, handler)?
+}
+
+/// Registers a `PUT` route.
+pub fn StateApp.put<S: Storable>(mut app: StateApp<S>, pattern: str, handler: fn(Context, mut S) -> http.Response) fails { http.RouteConflict } {
+    app.route(.Put, pattern, handler)?
+}
+
+/// Registers a `PATCH` route.
+pub fn StateApp.patch<S: Storable>(mut app: StateApp<S>, pattern: str, handler: fn(Context, mut S) -> http.Response) fails { http.RouteConflict } {
+    app.route(.Patch, pattern, handler)?
+}
+
+/// Registers a `DELETE` route.
+pub fn StateApp.delete<S: Storable>(mut app: StateApp<S>, pattern: str, handler: fn(Context, mut S) -> http.Response) fails { http.RouteConflict } {
+    app.route(.Delete, pattern, handler)?
+}
+
+/// Registers an explicit `HEAD` route.
+pub fn StateApp.head<S: Storable>(mut app: StateApp<S>, pattern: str, handler: fn(Context, mut S) -> http.Response) fails { http.RouteConflict } {
+    app.route(.Head, pattern, handler)?
+}
+
+/// Registers an `OPTIONS` route.
+pub fn StateApp.options<S: Storable>(mut app: StateApp<S>, pattern: str, handler: fn(Context, mut S) -> http.Response) fails { http.RouteConflict } {
+    app.route(.Options, pattern, handler)?
+}
+
+/// Groups routes and middleware under a shared path prefix (supports nesting).
+pub fn StateApp.scope<S: Storable>(
+    mut app: StateApp<S>,
+    prefix: str,
+    configure: (mut StateApp<S>) -> () fails E,
+) fails { http.RouteConflict, E } {
+    if prefix.is_empty() || prefix.byte(0) != '/' {
+        fail http.RouteConflict.InvalidPattern {
+            index: app.routes.len(),
+            path: prefix.clone(),
+            reason: "scope prefix must start with '/'"
+        }
+    }
+    let next = join_pattern(app.prefix, prefix)
+    let prev = std.mem.replace(mut app.prefix, move next)
+    defer { app.prefix = move prev }
+    configure(mut app)?
+}
+
+// === 2. Middleware & Fallback Hooks ===
+
+/// Registers a `before` hook receiving `(ctx, mut state)`.
+/// Return `.None` to continue or `.Some(response)` to stop early. Respects active `scope`.
+pub fn StateApp.before<S: Storable>(mut app: StateApp<S>, hook: fn(Context, mut S) -> Option<http.Response>) {
+    app.before_hooks.push(StateBeforeHook { prefix: app.prefix.clone(), hook })
+}
+
+/// Registers an `after` hook receiving `(ctx, mut state, move resp)`. Respects active `scope`.
+pub fn StateApp.after<S: Storable>(mut app: StateApp<S>, hook: fn(Context, mut S, move http.Response) -> http.Response) {
+    app.after_hooks.push(StateAfterHook { prefix: app.prefix.clone(), hook })
+}
+
+priv fn state_cors_preflight<S: Storable>(ctx: Context, mut _state: S) -> Option<http.Response> {
+    cors_preflight(ctx)
+}
+
+priv fn state_cors_headers<S: Storable>(_ctx: Context, mut _state: S, move resp: http.Response) -> http.Response {
+    apply_cors_headers(move resp)
+}
+
+/// Enables permissive CORS (`OPTIONS` preflight + `Access-Control-Allow-Origin: *`).
+/// Respects active `scope`.
+pub fn StateApp.use_cors<S: Storable>(mut app: StateApp<S>) {
+    app.before(state_cors_preflight<S>)
+    app.after(state_cors_headers<S>)
+}
+
+/// Sets a custom `404 Not Found` handler receiving `(ctx, mut state)`.
+pub fn StateApp.not_found<S: Storable>(mut app: StateApp<S>, handler: fn(Context, mut S) -> http.Response) {
+    app.on_not_found = .Some(handler)
+}
+
+/// Sets a custom `405 Method Not Allowed` handler receiving `(ctx, mut state, allow_header)`.
+pub fn StateApp.method_not_allowed<S: Storable>(mut app: StateApp<S>, handler: fn(Context, mut S, str) -> http.Response) {
+    app.on_method_not_allowed = .Some(handler)
+}
+
+// === 3. Shared Internal Dispatch ===
+
+priv fn StateApp.run_before<S: Storable>(app: StateApp<S>, ctx: Context, mut state: S) -> Option<http.Response> {
+    for i in 0..app.before_hooks.len() {
+        if path_matches_prefix(ctx.path, app.before_hooks[i].prefix) {
+            let run = app.before_hooks[i].hook
+            if run(ctx, mut state) is .Some(resp) {
+                return .Some(resp.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn StateApp.run_after<S: Storable>(app: StateApp<S>, ctx: Context, mut state: S, move resp: http.Response) -> http.Response {
+    let current = move resp
+    for i in 0..app.after_hooks.len() {
+        if path_matches_prefix(ctx.path, app.after_hooks[i].prefix) {
+            let run = app.after_hooks[i].hook
+            current = run(ctx, mut state, move current).clone()
+        }
+    }
+    current
+}
+
+priv fn StateApp.dispatch_not_found<S: Storable>(app: StateApp<S>, ctx: Context, mut state: S) -> http.Response {
+    let resp = if app.run_before(ctx, mut state) is .Some(early) {
+        move early
+    } else if app.on_not_found is .Some(handler) {
+        handler(ctx, mut state).clone()
+    } else {
+        http.Response.status(404)
+    }
+    app.run_after(ctx, mut state, move resp)
+}
+
+priv fn StateApp.dispatch_wrong_method<S: Storable>(app: StateApp<S>, ctx: Context, mut state: S, allow: str) -> http.Response {
+    let resp = if app.run_before(ctx, mut state) is .Some(early) {
+        move early
+    } else if app.on_method_not_allowed is .Some(handler) {
+        handler(ctx, mut state, allow).clone()
+    } else {
+        http.Response.wrong_method(allow)
+    }
+    app.run_after(ctx, mut state, move resp)
+}
+
+priv fn StateApp.invoke_route<S: Storable>(app: StateApp<S>, idx: u64, ctx: Context, mut state: S) -> http.Response {
+    let resp = if app.run_before(ctx, mut state) is .Some(early) {
+        move early
+    } else if idx >= app.routes.len() {
+        http.Response.status(404)
+    } else {
+        let run = app.routes[idx].handler
+        run(ctx, mut state).clone()
+    }
+    app.run_after(ctx, mut state, move resp)
+}
+
+// === 4. CompiledStateApp (In-Memory Testing + Live `http.Handler`) ===
+
+/// Compiled stateful app owning its `http.Router` and live state `S`.
+///
+/// Works both for zero-socket VM tests (`srv.get`, `srv.post`, `srv.state()`) and as a
+/// live `http.Handler` on Blood's single-threaded HTTP reactor (zero mutex overhead).
+pub struct CompiledStateApp<S: Storable> {
+    priv router: http.Router
+    priv app: StateApp<S>
+    priv state: S
+}
+
+/// Validates and compiles `app`'s routes and attaches `initial` state.
+pub fn StateApp.compile<S: Storable>(move app: StateApp<S>, move initial: S) -> CompiledStateApp<S> fails { http.RouteConflict } {
+    let b = http.RouterBuilder.new()
+    for i in 0..app.routes.len() {
+        b.add(app.routes[i].method, app.routes[i].router_pattern, app.routes[i].id)?
+    }
+    let router = b.compile()?
+    CompiledStateApp {
+        router: move router,
+        app: move app,
+        state: move initial,
+    }
+}
+
+/// Borrows the current state `S` (handy for assertions in tests).
+pub fn CompiledStateApp.state<S: Storable>(compiled: CompiledStateApp<S>) -> view S from { compiled } {
+    compiled.state
+}
+
+/// Consumes `compiled` and returns its owned state `S`.
+pub fn CompiledStateApp.into_state<S: Storable>(move compiled: CompiledStateApp<S>) -> S {
+    let CompiledStateApp { state, .. } = move compiled
+    state
+}
+
+priv fn CompiledStateApp.dispatch_raw<S: Storable>(
+    mut compiled: CompiledStateApp<S>,
+    method: http.Method,
+    target: str,
+    move headers: Vec<(str, str)>,
+    move body: Vec<u8>,
+) -> http.Response {
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+    let matched = compiled.router.match_target_bytes(method, target, mut spans)
+    let (path_str, query_str) = split_target(target)
+
+    match matched {
+        .Found { index, param_count, .. } => {
+            if index >= compiled.app.routes.len() {
+                return http.Response.status(404)
+            }
+            let raw_params = extract_matched_params(
+                target,
+                spans,
+                param_count,
+                compiled.app.routes[index].param_names.view_of(),
+            )
+            let ctx = context_from_parts(
+                method,
+                move path_str,
+                compiled.app.routes[index].source_pattern,
+                move query_str,
+                move raw_params,
+                move headers,
+                move body,
+            )
+            compiled.app.invoke_route(index, ctx, mut compiled.state)
+        }
+        .OptionsStar { allow } => http.Response.no_content().with_header("Allow", allow.to_owned())
+        .WrongMethod { allow } => {
+            let ctx = context_from_parts(method, move path_str, "", move query_str, [], move headers, move body)
+            compiled.app.dispatch_wrong_method(ctx, mut compiled.state, allow.to_owned())
+        }
+        .NotFound => {
+            let ctx = context_from_parts(method, move path_str, "", move query_str, [], move headers, move body)
+            compiled.app.dispatch_not_found(ctx, mut compiled.state)
+        }
+        .BadTarget => http.Response.status(400)
+    }
+}
+
+/// Sends one in-memory request to `compiled`, mutating its state in place (VM-safe & native).
+pub fn CompiledStateApp.call<S: Storable>(
+    mut compiled: CompiledStateApp<S>,
+    method: http.Method,
+    target: str,
+    headers: str = "",
+    body: str = "",
+) -> http.Response {
+    let parsed_headers = parse_headers(headers, 0, headers.len())
+    let body_vec = std.bytes.of_str(body)
+    compiled.dispatch_raw(method, target, move parsed_headers, move body_vec)
+}
+
+/// Sends an in-memory `GET` request.
+pub fn CompiledStateApp.get<S: Storable>(mut compiled: CompiledStateApp<S>, target: str, headers: str = "") -> http.Response {
+    compiled.call(.Get, target, headers, "")
+}
+
+/// Sends an in-memory `POST` request.
+pub fn CompiledStateApp.post<S: Storable>(mut compiled: CompiledStateApp<S>, target: str, body: str = "", headers: str = "") -> http.Response {
+    compiled.call(.Post, target, headers, body)
+}
+
+/// Sends an in-memory `PUT` request.
+pub fn CompiledStateApp.put<S: Storable>(mut compiled: CompiledStateApp<S>, target: str, body: str = "", headers: str = "") -> http.Response {
+    compiled.call(.Put, target, headers, body)
+}
+
+/// Sends an in-memory `PATCH` request.
+pub fn CompiledStateApp.patch<S: Storable>(mut compiled: CompiledStateApp<S>, target: str, body: str = "", headers: str = "") -> http.Response {
+    compiled.call(.Patch, target, headers, body)
+}
+
+/// Sends an in-memory `DELETE` request.
+pub fn CompiledStateApp.delete<S: Storable>(mut compiled: CompiledStateApp<S>, target: str, headers: str = "") -> http.Response {
+    compiled.call(.Delete, target, headers, "")
+}
+
+/// Lets any `CompiledStateApp<S>` run directly on `pkg/http`'s reactor via `http.serve_handler`.
+impl<S: Storable> http.Handler for CompiledStateApp<S> {
+    fn check_head(mut _h: Self, _head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool {
+        true
+    }
+
+    fn handle(mut h: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let target = http.target(rx, req.head)
+        let hspan = req.head.headers
+        let hoff = hspan.off.to_u64()
+        let headers = parse_headers(rx, hoff, hoff + hspan.len.to_u64())
+        let boff = req.body.off.to_u64()
+        let bend = boff + req.body.len.to_u64()
+        let body: Vec<u8> = if bend <= rx.len() {
+            let v: Vec<u8> = Vec.with_capacity(bend - boff)
+            for i in boff..bend {
+                v.push(rx[i])
+            }
+            v
+        } else {
+            []
+        }
+        let resp = h.dispatch_raw(req.head.method, target, move headers, move body)
+        let mode = if req.head.method is .Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
+        http.write_response(mut tx, move resp, date, close, mode)
+    }
+}
+
+// === 5. Live Stateful HTTP Server ===
+
+/// Starts a stateful HTTP server on `127.0.0.1:<port>`.
+pub fn serve_state<S: Storable>(
+    move app: StateApp<S>,
+    move initial: S,
+    port: u16,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    serve_state_with(move app, move initial, port, http.ServeOptions {})?
+}
+
+/// Starts a stateful HTTP server with custom `http.ServeOptions` (e.g. `addr: http.ANY_ADDR`).
+pub fn serve_state_with<S: Storable>(
+    move app: StateApp<S>,
+    move initial: S,
+    port: u16,
+    options: http.ServeOptions,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    let compiled = app.compile(move initial)?
+    let listener = http.listen_on(options.addr, port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let default_opts = http.ServeOptions {}
+    let max_conns = if options.max_conns == 0 { default_opts.max_conns } else { options.max_conns }
+    http.serve_handler(listener, mut compiled, options.config, max_conns)?
+}

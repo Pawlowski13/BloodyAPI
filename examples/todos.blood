@@ -1,0 +1,122 @@
+/// Stateful CRUD Todo API built with `bloody.StateApp` and middleware.
+///
+/// Run the server with:
+///   blood run bloody.todos.main
+namespace bloody.todos
+
+// === 1. Data & Shared State Types ===
+
+@derive(std.Json, Eq, Show)
+pub struct Todo {
+    pub id: u64
+    pub title: str
+    pub done: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CreateTodo {
+    pub title: str
+}
+
+/// Mutable state owned by the server and passed as `mut store` to every handler.
+pub struct TodoStore {
+    pub next_id: u64 = 1
+    pub requests: u64 = 0
+    pub items: Vec<Todo> = []
+}
+
+pub fn TodoStore.new() -> TodoStore {
+    TodoStore {}
+}
+
+// === 2. Routes & Middleware ===
+
+pub fn build_app() -> bloody.StateApp<TodoStore> fails { http.RouteConflict } {
+    let app = bloody.StateApp.new<TodoStore>()
+
+    // Built-in CORS (answers OPTIONS preflight + sets Access-Control-Allow-Origin: *)
+    app.use_cors()
+
+    // `before` hook: count every incoming request in shared state
+    app.before { _ctx, mut store =>
+        store.requests += 1
+        .None
+    }
+
+    // `after` hook: attach total request count as a response header
+    app.after { _ctx, mut store, move resp =>
+        resp.with_header("X-Request-Count", "${store.requests}")
+    }
+
+    // GET /todos  -->  200 OK  [...]
+    app.get("/todos", { _ctx, mut store =>
+        bloody.json(store.items)
+    })?
+
+    // GET /todos/:id  -->  200 OK {...}  or  404 Not Found
+    app.get("/todos/:id", { ctx, mut store =>
+        let id = ctx.param_u64("id") ?? return bloody.halt(400, "id must be a number")
+        for i in 0..store.items.len() {
+            if store.items[i].id == id {
+                return bloody.json(store.items[i])
+            }
+        }
+        bloody.halt(404, "todo #$id not found")
+    })?
+
+    // POST /todos  {"title":"buy milk"}  -->  201 Created  {"id":1,"title":"buy milk","done":false}
+    app.post("/todos", { ctx, mut store =>
+        let draft = try {
+            ctx.json<CreateTodo>()?
+        } catch {
+            std.json.Bad { .. } => return bloody.halt(422, "expected JSON {\"title\": \"...\"}")
+        }
+        let item = Todo { id: store.next_id, title: draft.title }
+        store.next_id += 1
+        store.items.push(item.clone())
+        bloody.json(item, 201)
+    })?
+
+    // PATCH /todos/:id  -->  200 OK  (toggles `done`)
+    app.patch("/todos/:id", { ctx, mut store =>
+        let id = ctx.param_u64("id") ?? return bloody.halt(400, "id must be a number")
+        for i in 0..store.items.len() {
+            if store.items[i].id == id {
+                store.items[i].done = !store.items[i].done
+                return bloody.json(store.items[i])
+            }
+        }
+        bloody.halt(404, "todo #$id not found")
+    })?
+
+    // DELETE /todos/:id  -->  204 No Content  or  404 Not Found
+    app.delete("/todos/:id", { ctx, mut store =>
+        let id = ctx.param_u64("id") ?? return bloody.halt(400, "id must be a number")
+        let kept: Vec<Todo> = []
+        let removed = false
+        for i in 0..store.items.len() {
+            if store.items[i].id == id {
+                removed = true
+            } else {
+                kept.push(store.items[i].clone())
+            }
+        }
+        if !removed {
+            return bloody.halt(404, "todo #$id not found")
+        }
+        store.items = move kept
+        bloody.halt(204)
+    })?
+
+    app
+}
+
+// === 3. Server Entry Point ===
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host } {
+        let app = build_app()?
+        std.sys.Stdio.eprintln("BloodyAPI Todo server listening on http://127.0.0.1:8080/todos")
+        bloody.serve_state(move app, TodoStore.new(), 8080)?
+    }
+}

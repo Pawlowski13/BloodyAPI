@@ -20,15 +20,31 @@ priv struct RouteEntry {
     priv handler: fn(Context) -> http.Response
 }
 
+priv struct BeforeHook {
+    priv prefix: str
+    priv hook: fn(Context) -> Option<http.Response>
+}
+
+priv struct AfterHook {
+    priv prefix: str
+    priv hook: fn(Context, move http.Response) -> http.Response
+}
+
 // === 1. App & Route Registration ===
 
-/// Sinatra-style HTTP application.
+/// Sinatra-style stateless HTTP application.
 ///
 /// 1. Create one with `bloody.App.new()`.
 /// 2. Add routes with `.get`, `.post`, `.put`, `.patch`, `.delete`, or `.scope("/api") { ... }`.
-/// 3. Serve it with `bloody.serve(move app, 8080)?` or test it in memory with `app.compile()?`.
+/// 3. Optional middleware: `.before(...)`, `.after(...)`, or `.use_cors()`.
+/// 4. Serve it with `bloody.serve(move app, 8080)?` or test it in memory with `app.compile()?`.
+///
+/// Need mutable shared state across requests (like an in-memory store or counter)?
+/// Use [[StateApp]] instead.
 pub struct App {
     priv routes: Vec<RouteEntry>
+    priv before_hooks: Vec<BeforeHook>
+    priv after_hooks: Vec<AfterHook>
     priv prefix: str
     priv on_not_found: Option<fn(Context) -> http.Response>
     priv on_method_not_allowed: Option<fn(Context, str) -> http.Response>
@@ -38,6 +54,8 @@ pub struct App {
 pub fn App.new() -> App {
     App {
         routes: [],
+        before_hooks: [],
+        after_hooks: [],
         prefix: "",
         on_not_found: .None,
         on_method_not_allowed: .None,
@@ -99,7 +117,7 @@ pub fn App.options(mut app: App, pattern: str, handler: fn(Context) -> http.Resp
     app.route(.Options, pattern, handler)?
 }
 
-/// Groups routes under a shared path prefix (supports nesting).
+/// Groups routes and middleware under a shared path prefix (supports nesting).
 pub fn App.scope(
     mut app: App,
     prefix: str,
@@ -119,6 +137,30 @@ pub fn App.scope(
     configure(mut app)?
 }
 
+// === 2. Middleware & Fallback Hooks ===
+
+/// Registers a Sinatra-style `before` hook that runs before route handlers.
+///
+/// Return `.None` to continue, or `.Some(response)` to stop early (e.g. auth guard `401`).
+/// When called inside `app.scope("/api")`, the hook only runs for paths under `/api`.
+pub fn App.before(mut app: App, hook: fn(Context) -> Option<http.Response>) {
+    app.before_hooks.push(BeforeHook { prefix: app.prefix.clone(), hook })
+}
+
+/// Registers a Sinatra-style `after` hook that runs after every response (including errors).
+///
+/// When called inside `app.scope("/api")`, the hook only runs for paths under `/api`.
+pub fn App.after(mut app: App, hook: fn(Context, move http.Response) -> http.Response) {
+    app.after_hooks.push(AfterHook { prefix: app.prefix.clone(), hook })
+}
+
+/// Enables permissive CORS (answers `OPTIONS` preflight with `204` and adds
+/// `Access-Control-Allow-Origin: *` to responses). Respects active `app.scope(...)`.
+pub fn App.use_cors(mut app: App) {
+    app.before(cors_preflight)
+    app.after(cors_headers)
+}
+
 /// Sets a custom `404 Not Found` handler.
 pub fn App.not_found(mut app: App, handler: fn(Context) -> http.Response) {
     app.on_not_found = .Some(handler)
@@ -129,34 +171,67 @@ pub fn App.method_not_allowed(mut app: App, handler: fn(Context, str) -> http.Re
     app.on_method_not_allowed = .Some(handler)
 }
 
-// === 2. Shared Internal Dispatch (Live Server + In-Memory Testing) ===
+// === 3. Shared Internal Dispatch (Live Server + In-Memory Testing) ===
 
 // Note: Blood's `fn(...)` pointers don't accept `from {}`, so the borrow checker assumes a
 // handler's return value could borrow `ctx`. Returning `.clone()` decouples ownership so
 // route handlers stay clean (`{ ctx => ... }` without `move ctx`).
 
+priv fn App.run_before(app: App, ctx: Context) -> Option<http.Response> {
+    for i in 0..app.before_hooks.len() {
+        if path_matches_prefix(ctx.path, app.before_hooks[i].prefix) {
+            let run = app.before_hooks[i].hook
+            if run(ctx) is .Some(resp) {
+                return .Some(resp.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn App.run_after(app: App, ctx: Context, move resp: http.Response) -> http.Response {
+    let current = move resp
+    for i in 0..app.after_hooks.len() {
+        if path_matches_prefix(ctx.path, app.after_hooks[i].prefix) {
+            let run = app.after_hooks[i].hook
+            current = run(ctx, move current).clone()
+        }
+    }
+    current
+}
+
 priv fn App.dispatch_not_found(app: App, ctx: Context) -> http.Response {
-    if app.on_not_found is .Some(handler) {
+    let resp = if app.run_before(ctx) is .Some(early) {
+        move early
+    } else if app.on_not_found is .Some(handler) {
         handler(ctx).clone()
     } else {
         http.Response.status(404)
     }
+    app.run_after(ctx, move resp)
 }
 
 priv fn App.dispatch_wrong_method(app: App, ctx: Context, allow: str) -> http.Response {
-    if app.on_method_not_allowed is .Some(handler) {
+    let resp = if app.run_before(ctx) is .Some(early) {
+        move early
+    } else if app.on_method_not_allowed is .Some(handler) {
         handler(ctx, allow).clone()
     } else {
         http.Response.wrong_method(allow)
     }
+    app.run_after(ctx, move resp)
 }
 
 priv fn App.invoke_route(app: App, idx: u64, ctx: Context) -> http.Response {
-    if idx >= app.routes.len() {
-        return http.Response.status(404)
+    let resp = if app.run_before(ctx) is .Some(early) {
+        move early
+    } else if idx >= app.routes.len() {
+        http.Response.status(404)
+    } else {
+        let run = app.routes[idx].handler
+        run(ctx).clone()
     }
-    let run = app.routes[idx].handler
-    run(ctx).clone()
+    app.run_after(ctx, move resp)
 }
 
 priv fn App.register_routes(app: App, mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -167,14 +242,15 @@ priv fn App.register_routes(app: App, mut b: http.RouterBuilder) fails { http.Ro
 
 priv fn App.handle_request(app: App, req: http.Request) -> http.Response {
     let empty_names: [str; 0] = []
+    let has_hooks = !app.before_hooks.is_empty() || !app.after_hooks.is_empty()
     if req.match_status == 405 {
-        if app.on_method_not_allowed is .Some(_) {
+        if has_hooks || app.on_method_not_allowed is .Some(_) {
             return app.dispatch_wrong_method(context_from_request(req, "", empty_names), req.allow)
         }
         return http.Response.wrong_method(req.allow)
     }
     if req.match_status == 404 || req.route_id == http.NO_ROUTE {
-        if app.on_not_found is .Some(_) {
+        if has_hooks || app.on_not_found is .Some(_) {
             return app.dispatch_not_found(context_from_request(req, "", empty_names))
         }
         return http.Response.status(404)
@@ -198,7 +274,7 @@ pub layer App.Layer(move app: App): http.App {
     }
 }
 
-// === 3. In-Memory Testing (Socket-Less & VM-Safe) ===
+// === 4. In-Memory Testing (Socket-Less & VM-Safe) ===
 
 /// A compiled `App` ready for fast, socket-less in-memory requests in tests.
 pub struct CompiledApp {
@@ -337,7 +413,7 @@ pub fn App.call(
     compiled.call(method, target, headers, body)
 }
 
-// === 4. Live HTTP Server ===
+// === 5. Live HTTP Server ===
 
 /// Starts an HTTP server on `127.0.0.1:<port>`.
 pub fn serve(move app: App, port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {

@@ -41,5 +41,7 @@ jobs:
       - name: Run full native test suite
         run: blood test
 
-      - name: Build example server binary
-        run: blood build bloody.example.main -o /tmp/bloody-demo
+      - name: Build example server binaries
+        run: |
+          blood build bloody.example.main -o /tmp/bloody-demo
+          blood build bloody.todos.main -o /tmp/bloody-todos
