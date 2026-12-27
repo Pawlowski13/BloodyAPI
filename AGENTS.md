@@ -53,7 +53,10 @@ BloodyAPI has **two dispatch paths** that share the exact same header parser (`p
 
 | File | Responsibility |
 |---|---|
-| `package.blood` / `package.lock` | Package manifest (`name: "bloody"`), `http` dep + transitive capability grants |
+| `package.blood` / `package.lock` | Package manifest (`name: "bloody"`, `toolchain: "0.0.25"`), `http` dep + transitive capability grants |
+| `blood-lint.json` | Lint configuration (`lexicon: true`, allows `unwired_export` for library exports) |
+| `CLAUDE.md` | Auto-load pointer (`@AGENTS.md`) for Claude Code and compatible tools |
+| `.github/workflows/ci.yml` | GitHub Actions CI running `blood check`, `blood lint`, native `blood test`, and example `blood build` |
 | `app.blood` | `App`, verb builders, `scope`, fallback hooks, shared dispatch, `App.Layer`, `CompiledApp`, `serve`/`serve_with` |
 | `context.blood` | `Context` struct, `parse_headers`, `context_from_parts`, `context_from_request`, param/query/header/cookie/body extractors |
 | `response.blood` | 6 response helpers (`text`, `html`, `json`, `bytes`, `redirect`, `halt`) |
