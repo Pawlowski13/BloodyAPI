@@ -18,7 +18,7 @@ HTTP Request -> Router -> before hooks -> Handler (+ optional mut state) -> afte
 ## Install
 
 ```sh
-blood pkg add github:Pawlowski13/BloodyAPI@v0.1.0
+blood pkg add github:Pawlowski13/BloodyAPI@v0.2.0
 blood pkg lock
 ```
 

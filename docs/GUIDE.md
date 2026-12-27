@@ -71,7 +71,7 @@ If you are brand new to Blood, keep this cheat table handy while reading the exa
 Install `bloody` from GitHub in your Blood project:
 
 ```sh
-blood pkg add github:Pawlowski13/BloodyAPI@v0.1.0
+blood pkg add github:Pawlowski13/BloodyAPI@v0.2.0
 blood pkg lock
 ```
 
@@ -82,7 +82,7 @@ Package {
     name: "myapi"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "bloody", source: .Git { url: "https://github.com/Pawlowski13/BloodyAPI", tag: "v0.1.0" } }
+        Dep { name: "bloody", source: .Git { url: "https://github.com/Pawlowski13/BloodyAPI", tag: "v0.2.0" } }
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
