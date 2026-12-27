@@ -66,14 +66,21 @@ If you are brand new to Blood, keep this cheat table handy while reading the exa
 
 ## Step 0: Add `bloody` to Your Project
 
-In your Blood project's `package.blood`, add `bloody` (by path or Git) alongside `http`:
+Install `bloody` from GitHub in your Blood project:
+
+```sh
+blood pkg add github:Pawlowski13/BloodyAPI@v0.1.0
+blood pkg lock
+```
+
+Or add it manually in `package.blood`:
 
 ```blood
 Package {
     name: "myapi"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "bloody", source: .Path { path: "../BloodyAPI" } }
+        Dep { name: "bloody", source: .Git { url: "https://github.com/Pawlowski13/BloodyAPI", tag: "v0.1.0" } }
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

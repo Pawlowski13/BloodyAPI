@@ -14,6 +14,13 @@ HTTP Request ---> App Router ---> Context (ctx) ---> Your Handler ---> Response
 | **Want a runnable server** | [examples/demo.blood](examples/demo.blood) — full working API (`blood run bloody.example.main`) |
 | **AI agent or contributor** | [AGENTS.md](AGENTS.md) — architecture diagram, exact API tables, and compiler invariants |
 
+## Install
+
+```sh
+blood pkg add github:Pawlowski13/BloodyAPI@v0.1.0
+blood pkg lock
+```
+
 ## Smallest Working API
 
 ```blood
