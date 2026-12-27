@@ -1,15 +1,24 @@
-/// Simple helpers for building HTTP responses.
+/// Simple helpers for building HTTP responses, RFC 9457 problem JSON, and RFC 6265 cookies.
 ///
 /// Every helper uses sensible defaults (like `200 OK`) so the common case is one short call:
-///   bloody.text("hello")                -> 200 text/plain
-///   bloody.text("created", 201)         -> 201 text/plain
-///   bloody.html("<h1>Hi</h1>")          -> 200 text/html
-///   bloody.json(user)                   -> 200 application/json
-///   bloody.json(user, 201)              -> 201 application/json
-///   bloody.redirect("/login")           -> 302 Found
-///   bloody.halt(404, "user not found")  -> 404 text/plain
-///   bloody.halt(204)                    -> 204 No Content
+///   bloody.text("hello")                   -> 200 text/plain
+///   bloody.text("created", 201)            -> 201 text/plain
+///   bloody.html("<h1>Hi</h1>")             -> 200 text/html
+///   bloody.json(user)                      -> 200 application/json
+///   bloody.json(user, 201)                 -> 201 application/json
+///   bloody.problem(422, "Invalid input")   -> 422 application/problem+json
+///   bloody.redirect("/login")              -> 302 Found
+///   bloody.halt(404, "user not found")     -> 404 text/plain
+///   bloody.halt(204)                       -> 204 No Content
 namespace bloody
+
+/// RFC 9457 Problem Details JSON payload returned by [[problem]].
+@derive(std.Json, Eq, Show)
+pub struct Problem {
+    pub status: u16
+    pub title: str
+    pub detail: str = ""
+}
 
 // === Text & HTML ===
 
@@ -23,11 +32,20 @@ pub fn html(body: str, code: u16 = 200) -> http.Response {
     http.Response.text(code, body.clone()).with_content_type("text/html; charset=utf-8")
 }
 
-// === JSON & Binary ===
+// === JSON, Problem Details & Binary ===
 
 /// Serializes `value` as JSON (`application/json`), defaulting to status `200`.
 pub fn json<T: std.Json>(value: T, code: u16 = 200) -> http.Response {
     http.Response.json<T>(code, value)
+}
+
+/// Returns an RFC 9457 `application/problem+json` error response.
+pub fn problem(code: u16, title: str, detail: str = "") -> http.Response {
+    http.Response.json<Problem>(code, Problem {
+        status: code,
+        title: title.clone(),
+        detail: detail.clone(),
+    }).with_content_type("application/problem+json")
 }
 
 /// Returns a raw binary response with an explicit `Content-Type`, defaulting to status `200`.
@@ -51,4 +69,50 @@ pub fn halt(code: u16, message: str = "") -> http.Response {
     } else {
         http.Response.text(code, message.clone())
     }
+}
+
+// === Cookies & Signed Sessions ===
+
+/// Appends a validated RFC 6265 `Set-Cookie` header (defaults to `HttpOnly; Secure; SameSite=Lax; Path=/`).
+/// Invalid cookie names, values, or paths (e.g. containing `;`, CR, or LF) are safely ignored.
+pub fn with_cookie(
+    move resp: http.Response,
+    name: str,
+    value: str,
+    options: http.CookieOptions = http.CookieOptions {},
+) -> http.Response {
+    if http.Cookie.format(name, value, options) is .Some(cookie_line) {
+        resp.with_added_header("Set-Cookie", cookie_line)
+    } else {
+        resp
+    }
+}
+
+/// Appends a tamper-evident keyed-BLAKE3 signed `Set-Cookie` header (verify with `ctx.signed_cookie`).
+/// An empty `secret` is safely ignored so unsigned cookies are never silently emitted.
+pub fn with_signed_cookie(
+    move resp: http.Response,
+    name: str,
+    value: str,
+    secret: [u8],
+    options: http.CookieOptions = http.CookieOptions {},
+) -> http.Response {
+    if secret.len() == 0 {
+        return resp
+    }
+    let signed = http.Cookie.sign(secret, value)
+    if signed.is_empty() {
+        return resp
+    }
+    with_cookie(move resp, name, signed, options)
+}
+
+/// Expires cookie `name` immediately by setting `Max-Age=0` and an empty value.
+pub fn clear_cookie(move resp: http.Response, name: str, path: str = "/") -> http.Response {
+    with_cookie(
+        move resp,
+        name,
+        "",
+        http.CookieOptions { path: path.clone(), max_age: .Some(0) },
+    )
 }

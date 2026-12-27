@@ -17,8 +17,8 @@ Welcome! This guide teaches you how to build an HTTP API in **Blood** with **Blo
 - [Step 5: Headers, Auth Tokens, Cookies, and Forms](#step-5-headers-auth-tokens-cookies-and-forms)
 - [Step 6: Grouping Routes with `scope`](#step-6-grouping-routes-with-scope)
 - [Step 7: Custom 404 and 405 Handlers](#step-7-custom-404-and-405-handlers)
-- [Step 8: All 6 Response Helpers](#step-8-all-6-response-helpers)
-- [Step 9: Middleware and CORS](#step-9-middleware-and-cors)
+- [Step 8: Response and Cookie Helpers](#step-8-response-and-cookie-helpers)
+- [Step 9: Middleware, CORS, and Security Headers](#step-9-middleware-cors-and-security-headers)
 - [Step 10: Shared Mutable State](#step-10-shared-mutable-state)
 - [Step 11: Testing Without a Server](#step-11-testing-without-a-server)
 - [Troubleshooting](#troubleshooting)
@@ -75,7 +75,7 @@ If you are brand new to Blood, keep this cheat table handy while reading the exa
 Install `bloody` from GitHub in your Blood project:
 
 ```sh
-blood pkg add github:Pawlowski13/BloodyAPI@v0.2.0
+blood pkg add github:Pawlowski13/BloodyAPI@v0.3.0
 blood pkg lock
 ```
 
@@ -86,7 +86,7 @@ Package {
     name: "myapi"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "bloody", source: .Git { url: "https://github.com/Pawlowski13/BloodyAPI", tag: "v0.2.0" } }
+        Dep { name: "bloody", source: .Git { url: "https://github.com/Pawlowski13/BloodyAPI", tag: "v0.3.0" } }
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
@@ -273,6 +273,44 @@ app.post("/login", { ctx =>
 > [!NOTE]
 > `form.view_of()` creates a read-only slice view of the `Vec<(str, str)>` without copying it, which is what `http.Form.get_cloned` expects.
 
+### Setting and reading cookies & signed sessions
+
+```blood
+app.post("/login", { _ctx =>
+    let r = bloody.with_cookie(bloody.text("logged in"), "theme", "dark")
+    // Keyed-BLAKE3 tamper-evident session cookie:
+    bloody.with_signed_cookie(move r, "sid", "user-42", "my-secret-key")
+})?
+
+app.get("/account", { ctx =>
+    let uid = ctx.signed_cookie("sid", "my-secret-key") ?? return bloody.halt(401, "invalid session")
+    bloody.text("signed in as $uid")
+})?
+
+app.post("/logout", { _ctx =>
+    bloody.clear_cookie(bloody.text("logged out"), "sid")
+})?
+```
+
+> [!NOTE]
+> `http.CookieOptions {}` defaults to `HttpOnly; Secure; SameSite=Lax; Path=/` for safety. For non-HTTPS local testing on a plain IP, pass `http.CookieOptions { secure: false }`.
+
+### Content negotiation & common header shortcuts
+
+```blood
+app.get("/data", { ctx =>
+    if ctx.accepts("application/json") {
+        bloody.json(Greeting { message: "hi", name: ctx.host() ?? "", times: 1 })
+    } else if ctx.accepts("text/html") {
+        bloody.html("<h1>Hi</h1>")
+    } else {
+        bloody.problem(406, "Not Acceptable", "Send Accept: application/json or text/html")
+    }
+})?
+```
+
+Other shortcuts: `ctx.content_type()`, `ctx.is_json()`, `ctx.host()`, and `ctx.user_agent()`.
+
 ### Setting custom response headers
 Chain `.with_header(name, value)` onto any response:
 
@@ -323,7 +361,7 @@ app.method_not_allowed { ctx, allow =>
 
 ---
 
-## Step 8: All 6 Response Helpers
+## Step 8: Response and Cookie Helpers
 
 Every response helper uses sensible defaults so the common case stays short:
 
@@ -332,36 +370,43 @@ Every response helper uses sensible defaults so the common case stays short:
 | `bloody.text(body, code = 200)` | `200` | `bloody.text("ok")`, `bloody.text("created", 201)` |
 | `bloody.html(body, code = 200)` | `200` | `bloody.html("<h1>Hello</h1>")` |
 | `bloody.json(val, code = 200)` | `200` | `bloody.json(user)`, `bloody.json(user, 201)` |
+| `bloody.problem(code, title, detail = "")` | *(required)* | `bloody.problem(422, "Invalid input", "missing title")` (`application/problem+json`) |
 | `bloody.bytes(move v, ct, code = 200)` | `200` | `bloody.bytes(move raw, "image/png")` |
 | `bloody.redirect(loc, code = 302)` | `302` | `bloody.redirect("/login")`, `bloody.redirect("/v2", 301)` |
 | `bloody.halt(code, msg = "")` | *(required)* | `bloody.halt(404, "not found")`, `bloody.halt(204)` |
+| `bloody.with_cookie(move r, name, val, opts)` | — | Appends RFC 6265 `Set-Cookie` header |
+| `bloody.with_signed_cookie(move r, name, val, secret, opts)` | — | Appends keyed-BLAKE3 signed `Set-Cookie` header |
+| `bloody.clear_cookie(move r, name, path = "/")` | — | Expires cookie immediately (`Max-Age=0`) |
 
 ---
 
-## Step 9: Middleware and CORS
+## Step 9: Middleware, CORS, and Security Headers
 
 Run logic **before** or **after** routes without repeating yourself:
 
 - **`app.before { ctx => ... }`**: return `.None` to keep going, or `.Some(response)` to stop early (like a `401` auth check).
-- **`app.after { ctx, move resp => ... }`**: modify every outgoing response (even 401/404/405), e.g. to attach security or tracing headers.
-- **`app.use_cors()`**: one-line CORS setup (handles `OPTIONS` preflight with `204` and adds `Access-Control-Allow-Origin: *`).
+- **`app.after { ctx, move resp => ... }`**: modify every outgoing response (even 401/404/405), e.g. to attach tracing headers.
+- **`app.use_cors()`** / **`app.use_cors_with(CorsOptions { ... })`**: handles `OPTIONS` preflight with `204` and adds CORS headers (restricting origins, credentials, and `Max-Age` in production).
+- **`app.use_security_headers()`**: sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer` (without overwriting headers a route sets explicitly).
 
-All three automatically respect `app.scope(...)` — hooks registered inside `app.scope("/api")` only run for paths under `/api` (and never falsely match `/apiv2`):
+All four automatically respect `app.scope(...)` — hooks registered inside `app.scope("/api")` only run for paths under `/api` (and never falsely match `/apiv2`):
 
 ```blood
-app.use_cors()
-
-app.after { _ctx, move resp =>
-    resp.with_header("X-Powered-By", "BloodyAPI")
-}
+app.use_security_headers()
 
 app.scope("/api") { mut api =>
+    api.use_cors_with(bloody.CorsOptions {
+        allow_origin: "https://app.example.com",
+        allow_credentials: true,
+        max_age: .Some(600),
+    })
+
     // Only protects `/api` and `/api/...`
     api.before { ctx =>
         if ctx.bearer() == .Some("secret") {
             .None
         } else {
-            .Some(bloody.halt(401, "unauthorized"))
+            .Some(bloody.problem(401, "Unauthorized"))
         }
     }
 
@@ -370,9 +415,9 @@ app.scope("/api") { mut api =>
 ```
 
 ```text
-GET /api/secret                           -->  401 Unauthorized  "unauthorized"  (+ X-Powered-By + CORS)
-GET /api/secret  Authorization: Bearer secret  -->  200 OK       "top secret"    (+ X-Powered-By + CORS)
-OPTIONS /api/secret                       -->  204 No Content    (CORS preflight handled automatically)
+GET /api/secret                                -->  401 application/problem+json (+ CORS & security headers)
+GET /api/secret  Authorization: Bearer secret  -->  200 OK "top secret"          (+ CORS & security headers)
+OPTIONS /api/secret                            -->  204 No Content               (CORS preflight handled before auth)
 ```
 
 ---
@@ -460,7 +505,9 @@ test "creates and reads back a todo" {
 | `srv.put(target, body = "", headers = "")` | Send a `PUT` request |
 | `srv.patch(target, body = "", headers = "")` | Send a `PATCH` request |
 | `srv.delete(target, headers = "")` | Send a `DELETE` request |
-| `srv.call(method, target, headers = "", body = "")` | Send any `http.Method` (e.g. `.Head`, `.Options`) |
+| `srv.head(target, headers = "")` | Send a `HEAD` request |
+| `srv.options(target, headers = "")` | Send an `OPTIONS` request |
+| `srv.call(method, target, headers = "", body = "")` | Send any `http.Method` |
 | `srv.state()` / `srv.into_state()` | Inspect or extract `S` (`CompiledStateApp<S>` only) |
 
 Run your checks and tests:
@@ -480,5 +527,6 @@ blood test                # run all tests natively (needs Clang 16+)
 | Cannot capture outer variable in `{ ctx => ... }` | Stored `fn(...)` pointers cannot capture local variables | Put shared data in a struct and use `bloody.StateApp.new<MyState>()` (Step 10) |
 | `unhandled_failure` on `app.get(...)` | Route registration can fail with `http.RouteConflict` | Add `?` at the end: `app.get("/path", ...)?` |
 | Syntax error on `let mut app = ...` | In Blood, `let` bindings are already mutable | Write `let app = bloody.App.new()` |
-| Server only reachable from `localhost` | `serve` / `serve_state` bind `127.0.0.1` by default | Pass `http.ServeOptions { addr: http.ANY_ADDR }` to `serve_with` or `serve_state_with` |
+| Server only reachable from `localhost` | `serve` / `serve_state` bind `127.0.0.1` by default | Pass `http.ServeOptions { addr: http.ANY_ADDR }` to `serve_with`, `serve_on_signals`, `serve_state_with`, or `serve_state_on_signals` |
+| Graceful shutdown on Ctrl-C / Docker `SIGTERM` | `serve` / `serve_state` run until cancelled | Use `bloody.serve_on_signals(move app, 8080)?` or `bloody.serve_state_on_signals(move app, init, 8080)?` |
 | Want full working examples | — | Read [examples/demo.blood](../examples/demo.blood), [examples/todos.blood](../examples/todos.blood), and [bloody_tests.blood](../bloody_tests.blood) |

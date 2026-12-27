@@ -41,6 +41,7 @@ priv struct StateAfterHook<S: Storable> {
 /// Sinatra-style HTTP application carrying typed mutable shared state `S`.
 pub struct StateApp<S: Storable> {
     priv routes: Vec<StateRoute<S>>
+    priv cors_rules: Vec<CorsRule>
     priv before_hooks: Vec<StateBeforeHook<S>>
     priv after_hooks: Vec<StateAfterHook<S>>
     priv prefix: str
@@ -52,6 +53,7 @@ pub struct StateApp<S: Storable> {
 pub fn StateApp.new<S: Storable>() -> StateApp<S> {
     StateApp {
         routes: [],
+        cors_rules: [],
         before_hooks: [],
         after_hooks: [],
         prefix: "",
@@ -152,19 +154,26 @@ pub fn StateApp.after<S: Storable>(mut app: StateApp<S>, hook: fn(Context, mut S
     app.after_hooks.push(StateAfterHook { prefix: app.prefix.clone(), hook })
 }
 
-priv fn state_cors_preflight<S: Storable>(ctx: Context, mut _state: S) -> Option<http.Response> {
-    cors_preflight(ctx)
-}
-
-priv fn state_cors_headers<S: Storable>(_ctx: Context, mut _state: S, move resp: http.Response) -> http.Response {
-    apply_cors_headers(move resp)
+priv fn state_security_headers<S: Storable>(_ctx: Context, mut _state: S, move resp: http.Response) -> http.Response {
+    security_headers(_ctx, move resp)
 }
 
 /// Enables permissive CORS (`OPTIONS` preflight + `Access-Control-Allow-Origin: *`).
 /// Respects active `scope`.
 pub fn StateApp.use_cors<S: Storable>(mut app: StateApp<S>) {
-    app.before(state_cors_preflight<S>)
-    app.after(state_cors_headers<S>)
+    app.use_cors_with(CorsOptions {})
+}
+
+/// Enables configurable CORS (`allow_origin`, `allow_methods`, `allow_headers`,
+/// `allow_credentials`, `max_age`). Respects active `scope`.
+pub fn StateApp.use_cors_with<S: Storable>(mut app: StateApp<S>, options: CorsOptions) {
+    app.cors_rules.push(CorsRule { prefix: app.prefix.clone(), options: options.clone() })
+}
+
+/// Attaches standard security response headers (`X-Content-Type-Options: nosniff`,
+/// `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`). Respects active `scope`.
+pub fn StateApp.use_security_headers<S: Storable>(mut app: StateApp<S>) {
+    app.after(state_security_headers<S>)
 }
 
 /// Sets a custom `404 Not Found` handler receiving `(ctx, mut state)`.
@@ -180,6 +189,9 @@ pub fn StateApp.method_not_allowed<S: Storable>(mut app: StateApp<S>, handler: f
 // === 3. Shared Internal Dispatch ===
 
 priv fn StateApp.run_before<S: Storable>(app: StateApp<S>, ctx: Context, mut state: S) -> Option<http.Response> {
+    if check_cors_preflight(app.cors_rules.view_of(), ctx) is .Some(resp) {
+        return .Some(resp)
+    }
     for i in 0..app.before_hooks.len() {
         if path_matches_prefix(ctx.path, app.before_hooks[i].prefix) {
             let run = app.before_hooks[i].hook
@@ -199,7 +211,7 @@ priv fn StateApp.run_after<S: Storable>(app: StateApp<S>, ctx: Context, mut stat
             current = run(ctx, mut state, move current).clone()
         }
     }
-    current
+    apply_cors_rules(app.cors_rules.view_of(), ctx, move current)
 }
 
 priv fn StateApp.dispatch_not_found<S: Storable>(app: StateApp<S>, ctx: Context, mut state: S) -> http.Response {
@@ -357,6 +369,16 @@ pub fn CompiledStateApp.delete<S: Storable>(mut compiled: CompiledStateApp<S>, t
     compiled.call(.Delete, target, headers, "")
 }
 
+/// Sends an in-memory `HEAD` request.
+pub fn CompiledStateApp.head<S: Storable>(mut compiled: CompiledStateApp<S>, target: str, headers: str = "") -> http.Response {
+    compiled.call(.Head, target, headers, "")
+}
+
+/// Sends an in-memory `OPTIONS` request.
+pub fn CompiledStateApp.options<S: Storable>(mut compiled: CompiledStateApp<S>, target: str, headers: str = "") -> http.Response {
+    compiled.call(.Options, target, headers, "")
+}
+
 /// Lets any `CompiledStateApp<S>` run directly on `pkg/http`'s reactor via `http.serve_handler`.
 impl<S: Storable> http.Handler for CompiledStateApp<S> {
     fn check_head(mut _h: Self, _head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool {
@@ -403,10 +425,35 @@ pub fn serve_state_with<S: Storable>(
     port: u16,
     options: http.ServeOptions,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
-    let compiled = app.compile(move initial)?
     let listener = http.listen_on(options.addr, port)?
     defer { std.sys.Net.close(move listener) ?? () }
+    serve_state_on(move app, move initial, listener, options)?
+}
+
+/// Serves a stateful app on an already-bound `listener` (handy for ephemeral port `0` or custom sockets).
+pub fn serve_state_on<S: Storable>(
+    move app: StateApp<S>,
+    move initial: S,
+    listener: std.os.Fd,
+    options: http.ServeOptions = http.ServeOptions {},
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    let compiled = app.compile(move initial)?
     let default_opts = http.ServeOptions {}
     let max_conns = if options.max_conns == 0 { default_opts.max_conns } else { options.max_conns }
     http.serve_handler(listener, mut compiled, options.config, max_conns)?
+}
+
+/// Starts a stateful HTTP server that drains in-flight requests cleanly on `SIGINT` (Ctrl-C) or `SIGTERM`.
+pub fn serve_state_on_signals<S: Storable>(
+    move app: StateApp<S>,
+    move initial: S,
+    port: u16,
+    options: http.ServeOptions = http.ServeOptions {},
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+    let compiled = app.compile(move initial)?
+    let listener = http.listen_on(options.addr, port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { signals.close() ?? () }
+    http.serve_on_signals_handler_plain(listener, mut compiled, signals, options)?
 }

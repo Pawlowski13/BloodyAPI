@@ -293,6 +293,100 @@ pub fn Context.cookie(ctx: Context, name: str) -> Option<str> {
     http.Cookie.get(hdr, name)
 }
 
+/// Reads and verifies a keyed-BLAKE3 signed cookie created with [[with_signed_cookie]].
+/// Returns `.None` if absent, tampered with, or signed under a different `secret`.
+pub fn Context.signed_cookie(ctx: Context, name: str, secret: [u8]) -> Option<str> {
+    if secret.len() == 0 {
+        return .None
+    }
+    let .Some(raw) = ctx.cookie(name) else { return .None }
+    http.Cookie.verify(secret, raw)
+}
+
+/// Returns the request `Host` header, or `.None`.
+pub fn Context.host(ctx: Context) -> Option<str> {
+    ctx.header("host")
+}
+
+/// Returns the request `User-Agent` header, or `.None`.
+pub fn Context.user_agent(ctx: Context) -> Option<str> {
+    ctx.header("user-agent")
+}
+
+/// Returns the media type from `Content-Type` without parameters (e.g. `"application/json"`).
+pub fn Context.content_type(ctx: Context) -> Option<str> {
+    let .Some(raw) = ctx.header("content-type") else { return .None }
+    let n = raw.len()
+    let semi = for i in 0..n {
+        if raw.byte(i) == ';' { break i }
+    } else {
+        n
+    }
+    let media = raw[0..semi].trim()
+    if media.is_empty() { .None } else { .Some(media) }
+}
+
+/// Returns `true` when `Content-Type` is `application/json` or any `*+json` media type.
+pub fn Context.is_json(ctx: Context) -> bool {
+    let .Some(ct) = ctx.content_type() else { return false }
+    if ct.eq_ignore_ascii_case("application/json") {
+        return true
+    }
+    ct.len() > 5 && ct[ct.len() - 5..ct.len()].eq_ignore_ascii_case("+json")
+}
+
+priv fn media_range_matches(range: str, wanted: str) -> bool {
+    if range == "*/*" || range.eq_ignore_ascii_case(wanted) {
+        return true
+    }
+    if range.len() >= 3 && range.ends_with("/*") {
+        let prefix = range[0..range.len() - 1]
+        return wanted.len() > prefix.len() && wanted[0..prefix.len()].eq_ignore_ascii_case(prefix)
+    }
+    false
+}
+
+/// Returns `true` when the `Accept` header permits `media_type` (exact match, `type/*`, or `*/*`).
+/// Respects explicit `q=0` rejections and returns `true` when no `Accept` header is sent (RFC 9110).
+pub fn Context.accepts(ctx: Context, media_type: str) -> bool {
+    let .Some(accept) = ctx.header("accept") else { return true }
+    let wanted = media_type.trim()
+    if wanted.is_empty() {
+        return false
+    }
+    let parts = accept.split(",")
+    for i in 0..parts.len() {
+        let item = parts[i].trim()
+        if item.is_empty() { continue }
+        let n = item.len()
+        let semi = for j in 0..n {
+            if item.byte(j) == ';' { break j }
+        } else {
+            n
+        }
+        let range = item[0..semi].trim()
+        // Reject explicit `q=0` (or `q=0.0`, `q=0.000`).
+        let rejected = false
+        if semi < n {
+            let tail = item[semi + 1..n].clone()
+            let params = tail.split(";")
+            for p in 0..params.len() {
+                let kv = params[p].trim()
+                if kv.len() >= 3 && (kv.byte(0) == 'q' || kv.byte(0) == 'Q') && kv.byte(1) == '=' {
+                    let qv = kv[2..kv.len()].trim()
+                    if qv == "0" || qv == "0.0" || qv == "0.00" || qv == "0.000" {
+                        rejected = true
+                    }
+                }
+            }
+        }
+        if !rejected && media_range_matches(range, wanted) {
+            return true
+        }
+    }
+    false
+}
+
 // === Request body ===
 
 /// Borrows the raw request body bytes.

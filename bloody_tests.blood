@@ -497,3 +497,263 @@ test "stateful todo example supports full CRUD lifecycle" {
     assert srv.state().items.len() == 1
     assert srv.state().items[0].id == 2
 }
+
+test "cookies, signed cookies, and clear_cookie work safely" {
+    let app = App.new()
+    app.post("/login", { _ctx =>
+        let r1 = with_cookie(text("ok"), "theme", "dark")
+        with_signed_cookie(move r1, "sid", "user-42", "super-secret-key")
+    })?
+    app.post("/logout", { _ctx =>
+        clear_cookie(text("bye"), "sid")
+    })?
+    app.get("/me", { ctx =>
+        let uid = ctx.signed_cookie("sid", "super-secret-key") ?? return halt(401, "invalid session")
+        let theme = ctx.cookie("theme") ?? "light"
+        text("uid=$uid|theme=$theme")
+    })?
+    app.get("/bad-cookie", { _ctx =>
+        // Malformed cookie value containing `;` or CR/LF must be safely ignored.
+        with_cookie(text("safe"), "bad", "x; Path=/evil")
+    })?
+
+    let srv = app.compile()?
+
+    let r_login = srv.post("/login")
+    assert r_login.status == 200
+    assert r_login.headers.contains("Set-Cookie: theme=dark; Path=/; SameSite=Lax; Secure; HttpOnly\r\n")
+    assert r_login.headers.contains("Set-Cookie: sid=")
+
+    // Extract signed cookie value from Set-Cookie header via `http.Cookie.sign` parity.
+    let signed_val = http.Cookie.sign("super-secret-key", "user-42")
+    let r_me = srv.get("/me", "Cookie: sid=$signed_val; theme=dark\r\n")
+    assert r_me.status == 200
+    assert body_str(r_me) == "uid=user-42|theme=dark"
+
+    // Tampered cookie is rejected with 401.
+    let r_tampered = srv.get("/me", "Cookie: sid=${signed_val}x\r\n")
+    assert r_tampered.status == 401
+
+    // Wrong secret is rejected with 401.
+    let wrong_val = http.Cookie.sign("other-secret", "user-42")
+    assert srv.get("/me", "Cookie: sid=$wrong_val\r\n").status == 401
+
+    // clear_cookie expires the cookie immediately.
+    let r_out = srv.post("/logout")
+    assert r_out.headers.contains("Set-Cookie: sid=; Path=/; Max-Age=0; SameSite=Lax; Secure; HttpOnly\r\n")
+
+    // Invalid Set-Cookie injection attempt is silently dropped.
+    let r_bad = srv.get("/bad-cookie")
+    assert r_bad.header("Set-Cookie") == .None
+}
+
+test "problem json, content negotiation, and header shortcuts" {
+    let app = App.new()
+    app.get("/data", { ctx =>
+        let host = ctx.host() ?? "none"
+        let ua = ctx.user_agent() ?? "none"
+        if ctx.accepts("application/json") {
+            json(Problem { status: 200, title: "ok", detail: "$host|$ua" })
+        } else if ctx.accepts("text/html") {
+            html("<p>$host|$ua</p>")
+        } else {
+            problem(406, "Not Acceptable", "supports json or html")
+        }
+    })?
+    app.post("/ingest", { ctx =>
+        if !ctx.is_json() {
+            return problem(415, "Unsupported Media Type", "got ${ctx.content_type() ?? "none"}")
+        }
+        text("json:${ctx.content_type() ?? ""}")
+    })?
+
+    let srv = app.compile()?
+
+    // Exact JSON Accept + Host + User-Agent
+    let r_json = srv.get("/data", "Accept: application/json\r\nHost: api.example\r\nUser-Agent: BloodyTest/1\r\n")
+    assert r_json.status == 200
+    assert r_json.content_type == "application/json"
+    let p = std.json.decode<Problem>(body_str(r_json))?
+    assert p == Problem { status: 200, title: "ok", detail: "api.example|BloodyTest/1" }
+
+    // Wildcard text/* Accept picks HTML
+    let r_html = srv.get("/data", "Accept: text/*\r\nHost: web.example\r\n")
+    assert r_html.status == 200
+    assert r_html.content_type == "text/html; charset=utf-8"
+    assert body_str(r_html) == "<p>web.example|none</p>"
+
+    // Explicit q=0 rejection triggers RFC 9457 application/problem+json
+    let r_406 = srv.get("/data", "Accept: application/json;q=0, image/png\r\n")
+    assert r_406.status == 406
+    assert r_406.content_type == "application/problem+json"
+    let prob = std.json.decode<Problem>(body_str(r_406))?
+    assert prob == Problem { status: 406, title: "Not Acceptable", detail: "supports json or html" }
+
+    // is_json handles charset params and +json suffixes
+    assert body_str(srv.post("/ingest", "{}", "Content-Type: application/json; charset=utf-8\r\n")) == "json:application/json"
+    assert body_str(srv.post("/ingest", "{}", "Content-Type: application/problem+json\r\n")) == "json:application/problem+json"
+    let r_415 = srv.post("/ingest", "hello", "Content-Type: text/plain\r\n")
+    assert r_415.status == 415
+    assert r_415.content_type == "application/problem+json"
+}
+
+test "use_cors_with, use_security_headers, and head/options runner parity" {
+    let app = App.new()
+    app.use_security_headers()
+    app.scope("/api") { mut api =>
+        api.use_cors_with(CorsOptions {
+            allow_origin: "https://app.example",
+            allow_credentials: true,
+            max_age: .Some(600),
+        })
+        api.get("/ping", { _ => text("pong") })?
+        api.get("/custom-frame", { _ => text("ok").with_header("X-Frame-Options", "SAMEORIGIN") })?
+    }?
+    app.get("/public", { _ => text("pub") })?
+
+    let srv = app.compile()?
+
+    // Preflight on /api/ping honors custom CorsOptions
+    let r_pre = srv.options("/api/ping")
+    assert r_pre.status == 204
+    assert r_pre.header("Access-Control-Allow-Origin") == .Some("https://app.example")
+    assert r_pre.header("Access-Control-Allow-Credentials") == .Some("true")
+    assert r_pre.header("Access-Control-Max-Age") == .Some("600")
+    assert r_pre.header("Vary") == .Some("Origin")
+
+    // GET on /api/ping gets both custom CORS and security headers
+    let r_get = srv.get("/api/ping")
+    assert r_get.status == 200
+    assert r_get.header("Access-Control-Allow-Origin") == .Some("https://app.example")
+    assert r_get.header("Access-Control-Allow-Credentials") == .Some("true")
+    assert r_get.header("Vary") == .Some("Origin")
+    assert r_get.header("X-Content-Type-Options") == .Some("nosniff")
+    assert r_get.header("X-Frame-Options") == .Some("DENY")
+    assert r_get.header("Referrer-Policy") == .Some("no-referrer")
+
+    // Handler-provided security header is preserved, not overwritten
+    let r_custom = srv.get("/api/custom-frame")
+    assert r_custom.header("X-Frame-Options") == .Some("SAMEORIGIN")
+
+    // HEAD runner helper works directly
+    assert srv.head("/api/ping").status == 200
+
+    // Outside `/api`, scoped CORS is NOT applied, while global security headers ARE
+    let r_pub = srv.get("/public")
+    assert r_pub.header("Access-Control-Allow-Origin") == .None
+    assert r_pub.header("X-Content-Type-Options") == .Some("nosniff")
+
+    // StateApp mirrors use_cors_with, use_security_headers, head, and options
+    let sapp = StateApp.new<CounterState>()
+    sapp.use_security_headers()
+    sapp.use_cors_with(CorsOptions { allow_origin: "https://state.example" })
+    sapp.get("/hit", { _ctx, mut st =>
+        st.hits += 1
+        text("n=${st.hits}")
+    })?
+    let ssrv = sapp.compile(CounterState {})?
+    assert ssrv.options("/hit").status == 204
+    assert ssrv.head("/hit").status == 200
+    let rs = ssrv.get("/hit")
+    assert rs.header("Access-Control-Allow-Origin") == .Some("https://state.example")
+    assert rs.header("X-Content-Type-Options") == .Some("nosniff")
+    assert ssrv.state().hits == 2
+}
+
+priv linear struct TcpServerArgs {
+    priv listener: std.os.Fd
+    priv stop: Shared<Atomic<bool>>
+}
+
+priv fn tcp_get_raw(port: u16, request: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: http.LOOPBACK }, port }
+    let client = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    defer { std.sys.Net.close(move client) ?? () }
+    std.sys.Net.send(client, request)?
+    let resp_buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(client, mut resp_buf, 4096)?
+        if n == 0 { break }
+    }
+    resp_buf.to_str()?
+}
+
+test "serve_on answers real TCP HTTP/1.1 requests over loopback (native)" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let listener = http.listen_on(http.LOOPBACK, 0)?
+        let port = try {
+            std.sys.Net.local_port(listener)?
+        } catch {
+            err => {
+                std.sys.Net.close(move listener) ?? ()
+                fail err
+            }
+        }
+        assert port > 0
+
+        let stop: Shared<Atomic<bool>> = Shared.new(Atomic.new(false))
+        let server_stop = stop.share()
+
+        let thread = match std.sys.Thread.spawn(
+            TcpServerArgs { listener: move listener, stop: move server_stop },
+            { move args =>
+                let TcpServerArgs { listener: srv_fd, stop: srv_stop } = move args
+                defer { std.sys.Net.close(move srv_fd) ?? () }
+                defer Shared.release(move srv_stop)
+                try {
+                    let app = App.new()
+                    app.use_cors()
+                    app.use_security_headers()
+                    app.get("/hello/:name", { ctx =>
+                        let name = ctx.param("name") ?? "world"
+                        text("tcp:$name")
+                    })?
+                    let opts = http.ServeOptions { tick_ms: .Some(5), drain_ms: 200 }
+                    serve_on(move app, srv_fd, opts, { _ms =>
+                        if Shared.with(srv_stop, { flag => flag.load(.Acquire) }) {
+                            .Stop
+                        } else {
+                            .Continue
+                        }
+                    })?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                    http.RouteConflict.Duplicate { .. }
+                    | http.RouteConflict.AmbiguousParam { .. }
+                    | http.RouteConflict.AmbiguousAffix { .. }
+                    | http.RouteConflict.DuplicateRouteId { .. }
+                    | http.RouteConflict.InvalidPattern { .. }
+                    | http.RouteConflict.BacktrackLimitExceeded { .. } => false
+                }
+            },
+        ) {
+            .Ok(t) => move t
+            .Err(err) => {
+                let TcpServerArgs { listener: fd, stop: st } = move err.arg
+                std.sys.Net.close(move fd) ?? ()
+                Shared.release(move st)
+                Shared.release(move stop)
+                fail err.error
+            }
+        }
+
+        // Send a real HTTP/1.1 request over a loopback TCP socket, then always stop & join.
+        let wire_opt = try {
+            Option<str>.Some(tcp_get_raw(port, "GET /hello/blood HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None
+        }
+
+        Shared.with(stop, { flag => flag.store(true, .Release) })
+        Shared.release(move stop)
+        let server_ok = std.sys.Thread.join(move thread)
+        assert server_ok
+
+        let .Some(wire) = wire_opt else { assert false; return }
+        assert wire.starts_with("HTTP/1.1 200 OK\r\n")
+        assert wire.contains("Access-Control-Allow-Origin: *\r\n")
+        assert wire.contains("X-Content-Type-Options: nosniff\r\n")
+        assert wire.ends_with("\r\n\r\ntcp:blood")
+    }
+}

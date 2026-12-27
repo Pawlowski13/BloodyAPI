@@ -36,13 +36,14 @@ priv struct AfterHook {
 ///
 /// 1. Create one with `bloody.App.new()`.
 /// 2. Add routes with `.get`, `.post`, `.put`, `.patch`, `.delete`, or `.scope("/api") { ... }`.
-/// 3. Optional middleware: `.before(...)`, `.after(...)`, or `.use_cors()`.
-/// 4. Serve it with `bloody.serve(move app, 8080)?` or test it in memory with `app.compile()?`.
+/// 3. Optional middleware: `.before(...)`, `.after(...)`, `.use_cors()`, `.use_cors_with(...)`, `.use_security_headers()`.
+/// 4. Serve it with `bloody.serve(move app, 8080)?` (or `serve_on_signals`) or test with `app.compile()?`.
 ///
 /// Need mutable shared state across requests (like an in-memory store or counter)?
 /// Use [[StateApp]] instead.
 pub struct App {
     priv routes: Vec<RouteEntry>
+    priv cors_rules: Vec<CorsRule>
     priv before_hooks: Vec<BeforeHook>
     priv after_hooks: Vec<AfterHook>
     priv prefix: str
@@ -54,6 +55,7 @@ pub struct App {
 pub fn App.new() -> App {
     App {
         routes: [],
+        cors_rules: [],
         before_hooks: [],
         after_hooks: [],
         prefix: "",
@@ -157,8 +159,19 @@ pub fn App.after(mut app: App, hook: fn(Context, move http.Response) -> http.Res
 /// Enables permissive CORS (answers `OPTIONS` preflight with `204` and adds
 /// `Access-Control-Allow-Origin: *` to responses). Respects active `app.scope(...)`.
 pub fn App.use_cors(mut app: App) {
-    app.before(cors_preflight)
-    app.after(cors_headers)
+    app.use_cors_with(CorsOptions {})
+}
+
+/// Enables configurable CORS (`allow_origin`, `allow_methods`, `allow_headers`,
+/// `allow_credentials`, `max_age`). Respects active `app.scope(...)`.
+pub fn App.use_cors_with(mut app: App, options: CorsOptions) {
+    app.cors_rules.push(CorsRule { prefix: app.prefix.clone(), options: options.clone() })
+}
+
+/// Attaches standard security response headers (`X-Content-Type-Options: nosniff`,
+/// `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`). Respects active `app.scope(...)`.
+pub fn App.use_security_headers(mut app: App) {
+    app.after(security_headers)
 }
 
 /// Sets a custom `404 Not Found` handler.
@@ -178,6 +191,9 @@ pub fn App.method_not_allowed(mut app: App, handler: fn(Context, str) -> http.Re
 // route handlers stay clean (`{ ctx => ... }` without `move ctx`).
 
 priv fn App.run_before(app: App, ctx: Context) -> Option<http.Response> {
+    if check_cors_preflight(app.cors_rules.view_of(), ctx) is .Some(resp) {
+        return .Some(resp)
+    }
     for i in 0..app.before_hooks.len() {
         if path_matches_prefix(ctx.path, app.before_hooks[i].prefix) {
             let run = app.before_hooks[i].hook
@@ -197,7 +213,7 @@ priv fn App.run_after(app: App, ctx: Context, move resp: http.Response) -> http.
             current = run(ctx, move current).clone()
         }
     }
-    current
+    apply_cors_rules(app.cors_rules.view_of(), ctx, move current)
 }
 
 priv fn App.dispatch_not_found(app: App, ctx: Context) -> http.Response {
@@ -242,7 +258,7 @@ priv fn App.register_routes(app: App, mut b: http.RouterBuilder) fails { http.Ro
 
 priv fn App.handle_request(app: App, req: http.Request) -> http.Response {
     let empty_names: [str; 0] = []
-    let has_hooks = !app.before_hooks.is_empty() || !app.after_hooks.is_empty()
+    let has_hooks = !app.cors_rules.is_empty() || !app.before_hooks.is_empty() || !app.after_hooks.is_empty()
     if req.match_status == 405 {
         if has_hooks || app.on_method_not_allowed is .Some(_) {
             return app.dispatch_wrong_method(context_from_request(req, "", empty_names), req.allow)
@@ -396,6 +412,16 @@ pub fn CompiledApp.delete(compiled: CompiledApp, target: str, headers: str = "")
     compiled.call(.Delete, target, headers, "")
 }
 
+/// Sends an in-memory `HEAD` request.
+pub fn CompiledApp.head(compiled: CompiledApp, target: str, headers: str = "") -> http.Response {
+    compiled.call(.Head, target, headers, "")
+}
+
+/// Sends an in-memory `OPTIONS` request.
+pub fn CompiledApp.options(compiled: CompiledApp, target: str, headers: str = "") -> http.Response {
+    compiled.call(.Options, target, headers, "")
+}
+
 /// Sends a one-off in-memory request directly against `app` (compiling once).
 /// For multiple requests in a test, call `let srv = app.compile()?` once instead.
 pub fn App.call(
@@ -431,5 +457,32 @@ pub fn serve_with(
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
     provide { App.Layer(move app) } {
         http.serve_with(port, options, on_tick)?
+    }
+}
+
+/// Serves `app` on an already-bound `listener` (handy for ephemeral port `0` or custom sockets).
+pub fn serve_on(
+    move app: App,
+    listener: std.os.Fd,
+    options: http.ServeOptions,
+    on_tick: u64 -> http.TickAction,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    provide { App.Layer(move app) } {
+        http.serve_on(listener, options, on_tick)?
+    }
+}
+
+/// Starts an HTTP server that drains in-flight requests cleanly on `SIGINT` (Ctrl-C) or `SIGTERM`.
+pub fn serve_on_signals(
+    move app: App,
+    port: u16,
+    options: http.ServeOptions = http.ServeOptions {},
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+    let listener = http.listen_on(options.addr, port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { signals.close() ?? () }
+    provide { App.Layer(move app) } {
+        http.serve_on_signals(listener, signals, options, { _ => .Continue })?
     }
 }
