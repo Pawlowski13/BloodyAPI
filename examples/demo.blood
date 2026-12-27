@@ -1,0 +1,88 @@
+/// Beginner-friendly example API built with BloodyAPI (`bloody`).
+///
+/// Run the server with:
+///   blood run bloody.example.main
+namespace bloody.example
+
+// === 1. JSON Request / Response Types ===
+// `@derive(std.Json)` generates JSON encoding and decoding automatically.
+
+@derive(std.Json, Eq, Show)
+pub struct Greeting {
+    pub message: str
+    pub name: str
+    pub times: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EchoRequest {
+    pub text: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EchoResponse {
+    pub id: u64
+    pub echoed: str
+}
+
+// === 2. Routes ===
+
+pub fn build_app() -> bloody.App fails { http.RouteConflict } {
+    let app = bloody.App.new()
+
+    // GET /  -->  200 OK  "Welcome to BloodyAPI! ..."
+    app.get("/", { _ =>
+        bloody.text("Welcome to BloodyAPI! Try GET /hello/ada?times=2\n")
+    })?
+
+    // GET /hello/ada?times=2  -->  200 OK  {"message":"Hello, ada!","name":"ada","times":2}
+    app.get("/hello/:name", { ctx =>
+        let name = ctx.param("name") ?? "world"
+        let times = ctx.query_u64("times") ?? 1
+        bloody.json(Greeting {
+            message: "Hello, $name!",
+            name,
+            times,
+        })
+    })?
+
+    // Group related routes under `/api/v1` with `scope`:
+    app.scope("/api/v1") { mut api =>
+        // GET /api/v1/health  -->  200 OK  "ok"
+        api.get("/health", { _ => bloody.text("ok") })?
+
+        // POST /api/v1/echo/42  {"text":"hi"}  -->  201 Created  {"id":42,"echoed":"hi"}
+        api.post("/echo/:id", { ctx =>
+            let id = ctx.param_u64("id") ?? return bloody.halt(400, "id must be a number")
+            let body = try {
+                ctx.json<EchoRequest>()?
+            } catch {
+                std.json.Bad { .. } => return bloody.halt(422, "expected JSON {\"text\": \"...\"}")
+            }
+            bloody.json(EchoResponse { id, echoed: body.text }, 201)
+        })?
+
+        // GET /api/v1/files/docs/guide.md  -->  200 OK  "requested file: docs/guide.md"
+        api.get("/files/*filepath", { ctx =>
+            let file = ctx.param("filepath") ?? ""
+            bloody.text("requested file: $file")
+        })?
+    }?
+
+    // Any unmatched URL  -->  404 Not Found
+    app.not_found { ctx =>
+        bloody.halt(404, "Route not found: ${ctx.path}\n")
+    }
+
+    app
+}
+
+// === 3. Server Entry Point ===
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host } {
+        let app = build_app()?
+        std.sys.Stdio.eprintln("BloodyAPI listening on http://127.0.0.1:8080")
+        bloody.serve(move app, 8080)?
+    }
+}

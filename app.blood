@@ -1,0 +1,359 @@
+/// BloodyAPI (`bloody`): a tiny, Sinatra-style HTTP router and API library for Blood.
+///
+/// Quick start:
+/// ```blood
+/// let app = bloody.App.new()
+/// app.get("/hello/:name", { ctx =>
+///     let name = ctx.param("name") ?? "world"
+///     bloody.text("Hello, $name!")
+/// })?
+/// bloody.serve(move app, 8080)?
+/// ```
+namespace bloody
+
+priv struct RouteEntry {
+    priv id: u32
+    priv method: http.Method
+    priv source_pattern: str
+    priv router_pattern: str
+    priv param_names: Vec<str>
+    priv handler: fn(Context) -> http.Response
+}
+
+// === 1. App & Route Registration ===
+
+/// Sinatra-style HTTP application.
+///
+/// 1. Create one with `bloody.App.new()`.
+/// 2. Add routes with `.get`, `.post`, `.put`, `.patch`, `.delete`, or `.scope("/api") { ... }`.
+/// 3. Serve it with `bloody.serve(move app, 8080)?` or test it in memory with `app.compile()?`.
+pub struct App {
+    priv routes: Vec<RouteEntry>
+    priv prefix: str
+    priv on_not_found: Option<fn(Context) -> http.Response>
+    priv on_method_not_allowed: Option<fn(Context, str) -> http.Response>
+}
+
+/// Creates a fresh, empty `App`.
+pub fn App.new() -> App {
+    App {
+        routes: [],
+        prefix: "",
+        on_not_found: .None,
+        on_method_not_allowed: .None,
+    }
+}
+
+/// Returns how many routes have been registered.
+pub fn App.len(app: App) -> u64 {
+    app.routes.len()
+}
+
+/// Registers a route for any `http.Method` and pattern (e.g. `"/users/:id"` or `"/files/*"`).
+pub fn App.route(mut app: App, method: http.Method, pattern: str, handler: fn(Context) -> http.Response) fails { http.RouteConflict } {
+    let full = join_pattern(app.prefix, pattern)
+    let id_u64 = app.routes.len()
+    let compiled = compile_pattern(full, id_u64)?
+    app.routes.push(RouteEntry {
+        id: id_u64.to_u32(),
+        method,
+        source_pattern: compiled.source,
+        router_pattern: compiled.router_pattern,
+        param_names: compiled.param_names,
+        handler,
+    })
+}
+
+/// Registers a `GET` route (automatically answers `HEAD` too).
+pub fn App.get(mut app: App, pattern: str, handler: fn(Context) -> http.Response) fails { http.RouteConflict } {
+    app.route(.Get, pattern, handler)?
+}
+
+/// Registers a `POST` route.
+pub fn App.post(mut app: App, pattern: str, handler: fn(Context) -> http.Response) fails { http.RouteConflict } {
+    app.route(.Post, pattern, handler)?
+}
+
+/// Registers a `PUT` route.
+pub fn App.put(mut app: App, pattern: str, handler: fn(Context) -> http.Response) fails { http.RouteConflict } {
+    app.route(.Put, pattern, handler)?
+}
+
+/// Registers a `PATCH` route.
+pub fn App.patch(mut app: App, pattern: str, handler: fn(Context) -> http.Response) fails { http.RouteConflict } {
+    app.route(.Patch, pattern, handler)?
+}
+
+/// Registers a `DELETE` route.
+pub fn App.delete(mut app: App, pattern: str, handler: fn(Context) -> http.Response) fails { http.RouteConflict } {
+    app.route(.Delete, pattern, handler)?
+}
+
+/// Registers an explicit `HEAD` route.
+pub fn App.head(mut app: App, pattern: str, handler: fn(Context) -> http.Response) fails { http.RouteConflict } {
+    app.route(.Head, pattern, handler)?
+}
+
+/// Registers an `OPTIONS` route.
+pub fn App.options(mut app: App, pattern: str, handler: fn(Context) -> http.Response) fails { http.RouteConflict } {
+    app.route(.Options, pattern, handler)?
+}
+
+/// Groups routes under a shared path prefix (supports nesting).
+pub fn App.scope(
+    mut app: App,
+    prefix: str,
+    configure: (mut App) -> () fails E,
+) fails { http.RouteConflict, E } {
+    if prefix.is_empty() || prefix.byte(0) != '/' {
+        fail http.RouteConflict.InvalidPattern {
+            index: app.routes.len(),
+            path: prefix.clone(),
+            reason: "scope prefix must start with '/'"
+        }
+    }
+    // Compute `next` before mutating `app.prefix` so we don't alias `app` in one call.
+    let next = join_pattern(app.prefix, prefix)
+    let prev = std.mem.replace(mut app.prefix, move next)
+    defer { app.prefix = move prev }
+    configure(mut app)?
+}
+
+/// Sets a custom `404 Not Found` handler.
+pub fn App.not_found(mut app: App, handler: fn(Context) -> http.Response) {
+    app.on_not_found = .Some(handler)
+}
+
+/// Sets a custom `405 Method Not Allowed` handler receiving `(ctx, allow_header)`.
+pub fn App.method_not_allowed(mut app: App, handler: fn(Context, str) -> http.Response) {
+    app.on_method_not_allowed = .Some(handler)
+}
+
+// === 2. Shared Internal Dispatch (Live Server + In-Memory Testing) ===
+
+// Note: Blood's `fn(...)` pointers don't accept `from {}`, so the borrow checker assumes a
+// handler's return value could borrow `ctx`. Returning `.clone()` decouples ownership so
+// route handlers stay clean (`{ ctx => ... }` without `move ctx`).
+
+priv fn App.dispatch_not_found(app: App, ctx: Context) -> http.Response {
+    if app.on_not_found is .Some(handler) {
+        handler(ctx).clone()
+    } else {
+        http.Response.status(404)
+    }
+}
+
+priv fn App.dispatch_wrong_method(app: App, ctx: Context, allow: str) -> http.Response {
+    if app.on_method_not_allowed is .Some(handler) {
+        handler(ctx, allow).clone()
+    } else {
+        http.Response.wrong_method(allow)
+    }
+}
+
+priv fn App.invoke_route(app: App, idx: u64, ctx: Context) -> http.Response {
+    if idx >= app.routes.len() {
+        return http.Response.status(404)
+    }
+    let run = app.routes[idx].handler
+    run(ctx).clone()
+}
+
+priv fn App.register_routes(app: App, mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    for i in 0..app.routes.len() {
+        b.add(app.routes[i].method, app.routes[i].router_pattern, app.routes[i].id)?
+    }
+}
+
+priv fn App.handle_request(app: App, req: http.Request) -> http.Response {
+    let empty_names: [str; 0] = []
+    if req.match_status == 405 {
+        if app.on_method_not_allowed is .Some(_) {
+            return app.dispatch_wrong_method(context_from_request(req, "", empty_names), req.allow)
+        }
+        return http.Response.wrong_method(req.allow)
+    }
+    if req.match_status == 404 || req.route_id == http.NO_ROUTE {
+        if app.on_not_found is .Some(_) {
+            return app.dispatch_not_found(context_from_request(req, "", empty_names))
+        }
+        return http.Response.status(404)
+    }
+    let idx = req.route_id.to_u64()
+    if idx >= app.routes.len() {
+        return http.Response.status(404)
+    }
+    let ctx = context_from_request(req, app.routes[idx].source_pattern, app.routes[idx].param_names.view_of())
+    app.invoke_route(idx, ctx)
+}
+
+/// Bridges a `bloody.App` into `pkg/http`'s `http.App` service (for `http.serve`, middleware, etc.).
+pub layer App.Layer(move app: App): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        app.register_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        app.handle_request(req)
+    }
+}
+
+// === 3. In-Memory Testing (Socket-Less & VM-Safe) ===
+
+/// A compiled `App` ready for fast, socket-less in-memory requests in tests.
+pub struct CompiledApp {
+    priv router: http.Router
+    priv app: App
+}
+
+/// Validates and compiles all routes into a `CompiledApp`.
+pub fn App.compile(move app: App) -> CompiledApp fails { http.RouteConflict } {
+    let b = http.RouterBuilder.new()
+    app.register_routes(mut b)?
+    let router = b.compile()?
+    CompiledApp { router: move router, app: move app }
+}
+
+priv fn split_target(target: str) -> (str, str) {
+    let n = target.len()
+    let q = for i in 0..n {
+        if target.byte(i) == '?' { break i }
+    } else {
+        n
+    }
+    if q < n {
+        (target[0..q].clone(), target[q + 1..n].clone())
+    } else {
+        (target.clone(), "")
+    }
+}
+
+priv fn extract_matched_params(
+    target: str,
+    spans: [http.ParamSpan; 16],
+    param_count: u8,
+    names: [str],
+) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..param_count.to_u64() {
+        let sp = spans[i]
+        let off = sp.off.to_u64()
+        let end = off + sp.len.to_u64()
+        let name = if i < names.len() { names[i].clone() } else { "$i" }
+        let val = if end <= target.len() { target[off..end].clone() } else { "" }
+        out.push((move name, move val))
+    }
+    out
+}
+
+/// Sends one in-memory request to `compiled` (no network sockets, runs in both VM and native).
+pub fn CompiledApp.call(
+    compiled: CompiledApp,
+    method: http.Method,
+    target: str,
+    headers: str = "",
+    body: str = "",
+) -> http.Response {
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+    let matched = compiled.router.match_target_bytes(method, target, mut spans)
+    let (path_str, query_str) = split_target(target)
+    let parsed_headers = parse_headers(headers, 0, headers.len())
+    let body_vec = std.bytes.of_str(body)
+
+    match matched {
+        .Found { index, param_count, .. } => {
+            if index >= compiled.app.routes.len() {
+                return http.Response.status(404)
+            }
+            let raw_params = extract_matched_params(
+                target,
+                spans,
+                param_count,
+                compiled.app.routes[index].param_names.view_of(),
+            )
+            let ctx = context_from_parts(
+                method,
+                move path_str,
+                compiled.app.routes[index].source_pattern,
+                move query_str,
+                move raw_params,
+                move parsed_headers,
+                move body_vec,
+            )
+            compiled.app.invoke_route(index, ctx)
+        }
+        .OptionsStar { allow } => http.Response.no_content().with_header("Allow", allow.to_owned())
+        .WrongMethod { allow } => {
+            let ctx = context_from_parts(method, move path_str, "", move query_str, [], move parsed_headers, move body_vec)
+            compiled.app.dispatch_wrong_method(ctx, allow.to_owned())
+        }
+        .NotFound => {
+            let ctx = context_from_parts(method, move path_str, "", move query_str, [], move parsed_headers, move body_vec)
+            compiled.app.dispatch_not_found(ctx)
+        }
+        .BadTarget => http.Response.status(400)
+    }
+}
+
+/// Sends an in-memory `GET` request.
+pub fn CompiledApp.get(compiled: CompiledApp, target: str, headers: str = "") -> http.Response {
+    compiled.call(.Get, target, headers, "")
+}
+
+/// Sends an in-memory `POST` request.
+pub fn CompiledApp.post(compiled: CompiledApp, target: str, body: str = "", headers: str = "") -> http.Response {
+    compiled.call(.Post, target, headers, body)
+}
+
+/// Sends an in-memory `PUT` request.
+pub fn CompiledApp.put(compiled: CompiledApp, target: str, body: str = "", headers: str = "") -> http.Response {
+    compiled.call(.Put, target, headers, body)
+}
+
+/// Sends an in-memory `PATCH` request.
+pub fn CompiledApp.patch(compiled: CompiledApp, target: str, body: str = "", headers: str = "") -> http.Response {
+    compiled.call(.Patch, target, headers, body)
+}
+
+/// Sends an in-memory `DELETE` request.
+pub fn CompiledApp.delete(compiled: CompiledApp, target: str, headers: str = "") -> http.Response {
+    compiled.call(.Delete, target, headers, "")
+}
+
+/// Sends a one-off in-memory request directly against `app` (compiling once).
+/// For multiple requests in a test, call `let srv = app.compile()?` once instead.
+pub fn App.call(
+    app: App,
+    method: http.Method,
+    target: str,
+    headers: str = "",
+    body: str = "",
+) -> http.Response {
+    let compiled = try {
+        app.clone().compile()?
+    } catch {
+        err => return http.Response.text(500, std.text.show(err))
+    }
+    compiled.call(method, target, headers, body)
+}
+
+// === 4. Live HTTP Server ===
+
+/// Starts an HTTP server on `127.0.0.1:<port>`.
+pub fn serve(move app: App, port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    provide { App.Layer(move app) } {
+        http.serve(port)?
+    }
+}
+
+/// Starts an HTTP server with custom `http.ServeOptions` (e.g. `addr: http.ANY_ADDR`).
+pub fn serve_with(
+    move app: App,
+    port: u16,
+    options: http.ServeOptions,
+    on_tick: u64 -> http.TickAction,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    provide { App.Layer(move app) } {
+        http.serve_with(port, options, on_tick)?
+    }
+}

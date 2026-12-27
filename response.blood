@@ -1,0 +1,54 @@
+/// Simple helpers for building HTTP responses.
+///
+/// Every helper uses sensible defaults (like `200 OK`) so the common case is one short call:
+///   bloody.text("hello")                -> 200 text/plain
+///   bloody.text("created", 201)         -> 201 text/plain
+///   bloody.html("<h1>Hi</h1>")          -> 200 text/html
+///   bloody.json(user)                   -> 200 application/json
+///   bloody.json(user, 201)              -> 201 application/json
+///   bloody.redirect("/login")           -> 302 Found
+///   bloody.halt(404, "user not found")  -> 404 text/plain
+///   bloody.halt(204)                    -> 204 No Content
+namespace bloody
+
+// === Text & HTML ===
+
+/// Returns a plain-text response (`text/plain; charset=utf-8`), defaulting to status `200`.
+pub fn text(body: str, code: u16 = 200) -> http.Response {
+    http.Response.text(code, body.clone())
+}
+
+/// Returns an HTML response (`text/html; charset=utf-8`), defaulting to status `200`.
+pub fn html(body: str, code: u16 = 200) -> http.Response {
+    http.Response.text(code, body.clone()).with_content_type("text/html; charset=utf-8")
+}
+
+// === JSON & Binary ===
+
+/// Serializes `value` as JSON (`application/json`), defaulting to status `200`.
+pub fn json<T: std.Json>(value: T, code: u16 = 200) -> http.Response {
+    http.Response.json<T>(code, value)
+}
+
+/// Returns a raw binary response with an explicit `Content-Type`, defaulting to status `200`.
+pub fn bytes(move data: Vec<u8>, content_type: str, code: u16 = 200) -> http.Response {
+    http.Response.bytes(code, move data).with_content_type(content_type)
+}
+
+// === Redirects & Errors / Status ===
+
+/// Returns a redirect response with a `Location` header, defaulting to `302 Found`.
+pub fn redirect(location: str, code: u16 = 302) -> http.Response {
+    http.Response.empty(code).with_header("Location", location)
+}
+
+/// Stops and returns any HTTP status code with an optional plain-text message.
+///
+/// Examples: `bloody.halt(204)`, `bloody.halt(400, "bad id")`, `bloody.halt(404, "not found")`.
+pub fn halt(code: u16, message: str = "") -> http.Response {
+    if message.is_empty() {
+        http.Response.status(code)
+    } else {
+        http.Response.text(code, message.clone())
+    }
+}

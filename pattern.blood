@@ -1,0 +1,199 @@
+/// Internal Sinatra route-pattern translator and RFC 3986 percent-decoder.
+///
+/// Turns Sinatra patterns into `pkg/http`'s radix-trie syntax:
+///   /users/:id       ->  /users/{id}       (params: ["id"])
+///   /reports/:n.json ->  /reports/{n}.json (params: ["n"])
+///   /files/*         ->  /files/*splat     (params: ["splat"])
+///   /assets/*path    ->  /assets/*path     (params: ["path"])
+namespace bloody
+
+priv struct CompiledPattern {
+    priv source: str
+    priv router_pattern: str
+    priv param_names: Vec<str>
+}
+
+// === Character helpers ===
+
+priv fn is_param_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_param_cont(b: u8) -> bool {
+    is_param_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+// === Percent-decoding ===
+
+/// Decodes `%XX` percent-escapes in a URL path segment (leaving `+` untouched).
+/// Falls back to returning `raw` unchanged if escapes or UTF-8 are invalid.
+pub fn decode_percent(raw: str) -> str {
+    let n = raw.len()
+    let has_pct = for i in 0..n {
+        if raw.byte(i) == '%' { break true }
+    } else {
+        false
+    }
+    if !has_pct {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = raw.byte(i)
+        if b == '%' && i + 2 < n {
+            let hi = hex_val(raw.byte(i + 1))
+            let lo = hex_val(raw.byte(i + 2))
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push_byte((h << 4) | l)
+                continue(i + 3)
+            }
+        }
+        out.push_byte(b)
+        continue(i + 1)
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => raw.clone()
+    }
+}
+
+// === Scope prefix joining & pattern compilation ===
+
+/// Joins a scope prefix (e.g. `"/api/v1"`) with a route pattern (e.g. `"/users/:id"`).
+priv fn join_pattern(prefix: str, pattern: str) -> str {
+    if prefix.is_empty() || prefix == "/" {
+        return pattern.clone()
+    }
+    let base_end = prefix.len()
+    while base_end > 1 && prefix.byte(base_end - 1) == '/' {
+        base_end -= 1
+    }
+    if pattern.is_empty() || pattern == "/" {
+        // Clone the slice so `join_pattern` returns an owned `str` (no borrow of `prefix`).
+        return prefix[0..base_end].clone()
+    }
+    let out = std.text.with_capacity(base_end + pattern.len() + 1)
+    out.push(prefix[0..base_end])
+    if pattern.byte(0) != '/' {
+        out.push("/")
+    }
+    out.push(pattern)
+    out
+}
+
+priv fn push_braced_param(mut out: str, mut names: Vec<str>, move name: str) {
+    out.push("{")
+    out.push(name)
+    out.push("}")
+    names.push(move name)
+}
+
+/// Translates one path segment `pattern[seg_start..seg_end]` into `out` and records param names.
+priv fn compile_segment(
+    pattern: str,
+    seg_start: u64,
+    seg_end: u64,
+    route_index: u64,
+    mut out: str,
+    mut names: Vec<str>,
+) fails { http.RouteConflict } {
+    // Wildcard segment: `*` -> `*splat`, `*filepath` -> `*filepath`.
+    if pattern.byte(seg_start) == '*' {
+        let name = if seg_start + 1 == seg_end {
+            "splat"
+        } else {
+            pattern[seg_start + 1..seg_end].clone()
+        }
+        out.push("*")
+        out.push(name)
+        names.push(move name)
+        return
+    }
+
+    // Normal or inline-affix segment: expand `:name` -> `{name}` and record `{name}`.
+    loop (i: u64 = seg_start) {
+        if i >= seg_end { break }
+        let c = pattern.byte(i)
+        if c == ':' {
+            let name_start = i + 1
+            if name_start >= seg_end || !is_param_start(pattern.byte(name_start)) {
+                fail http.RouteConflict.InvalidPattern {
+                    index: route_index,
+                    path: pattern.clone(),
+                    reason: "':' parameter must start with an ASCII letter or '_'"
+                }
+            }
+            let name_end = name_start + 1
+            while name_end < seg_end && is_param_cont(pattern.byte(name_end)) {
+                name_end += 1
+            }
+            let name = pattern[name_start..name_end].clone()
+            push_braced_param(mut out, mut names, move name)
+            continue(name_end)
+        } else if c == '{' {
+            let close = i + 1
+            while close < seg_end && pattern.byte(close) != '}' {
+                close += 1
+            }
+            if close >= seg_end || close == i + 1 {
+                fail http.RouteConflict.InvalidPattern {
+                    index: route_index,
+                    path: pattern.clone(),
+                    reason: "malformed '{param}' segment"
+                }
+            }
+            let name = pattern[i + 1..close].clone()
+            push_braced_param(mut out, mut names, move name)
+            continue(close + 1)
+        } else {
+            out.push(pattern[i..i + 1])
+            continue(i + 1)
+        }
+    }
+}
+
+/// Translates a Sinatra/Blood route pattern into an `http.Router` template and ordered param names.
+priv fn compile_pattern(pattern: str, route_index: u64 = 0) -> CompiledPattern fails { http.RouteConflict } {
+    let n = pattern.len()
+    if n == 0 || pattern.byte(0) != '/' {
+        fail http.RouteConflict.InvalidPattern {
+            index: route_index,
+            path: pattern.clone(),
+            reason: "route pattern must start with '/'"
+        }
+    }
+    let out = std.text.with_capacity(n + 8)
+    let names: Vec<str> = []
+    loop (at: u64 = 0) {
+        if at >= n { break }
+        if pattern.byte(at) == '/' {
+            out.push("/")
+            continue(at + 1)
+        }
+        let seg_end = at
+        while seg_end < n && pattern.byte(seg_end) != '/' {
+            seg_end += 1
+        }
+        compile_segment(pattern, at, seg_end, route_index, mut out, mut names)?
+        continue(seg_end)
+    }
+    CompiledPattern {
+        source: pattern.clone(),
+        router_pattern: move out,
+        param_names: move names,
+    }
+}

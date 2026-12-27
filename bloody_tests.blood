@@ -1,0 +1,316 @@
+/// Test suite for BloodyAPI (`bloody`).
+namespace bloody
+
+@derive(std.Json, Eq, Show)
+priv struct ItemPayload {
+    name: str
+    qty: u64
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ItemEcho {
+    id: u64
+    name: str
+    qty: u64
+    verbose: bool
+}
+
+priv fn body_str(resp: http.Response) -> str {
+    match resp.body {
+        .Text(s) => s.clone()
+        .Bytes(v) => std.text.from_utf8_slice(v.view_of()) ?? ""
+        .Empty | .SizedEmpty(_) => ""
+    }
+}
+
+test "compile_pattern translates sinatra params, affixes, and splats" {
+    let p1 = compile_pattern("/users/:id/posts/:slug")?
+    assert p1.router_pattern == "/users/{id}/posts/{slug}"
+    assert p1.param_names.len() == 2
+    assert p1.param_names[0] == "id"
+    assert p1.param_names[1] == "slug"
+
+    let p2 = compile_pattern("/reports/:name.json")?
+    assert p2.router_pattern == "/reports/{name}.json"
+    assert p2.param_names[0] == "name"
+
+    let p3 = compile_pattern("/files/*")?
+    assert p3.router_pattern == "/files/*splat"
+    assert p3.param_names[0] == "splat"
+
+    let p4 = compile_pattern("/assets/*filepath")?
+    assert p4.router_pattern == "/assets/*filepath"
+    assert p4.param_names[0] == "filepath"
+
+    let p5 = compile_pattern("/items/{item_id}")?
+    assert p5.router_pattern == "/items/{item_id}"
+    assert p5.param_names[0] == "item_id"
+}
+
+test "compile_pattern rejects invalid patterns" {
+    assert (try compile_pattern("no-leading-slash")).is_err()
+    assert (try compile_pattern("/users/:")).is_err()
+    assert (try compile_pattern("/users/:123")).is_err()
+    assert (try compile_pattern("/users/{unclosed")).is_err()
+}
+
+test "decode_percent decodes utf8 without converting plus" {
+    assert decode_percent("hello%20world+1") == "hello world+1"
+    assert decode_percent("caf%C3%A9") == "café"
+    assert decode_percent("plain") == "plain"
+    assert decode_percent("bad%ZZescape") == "bad%ZZescape"
+    assert decode_percent("%FF%FE") == "%FF%FE"
+}
+
+test "join_pattern normalizes scope prefixes" {
+    assert join_pattern("", "/users") == "/users"
+    assert join_pattern("/", "/users") == "/users"
+    assert join_pattern("/api/v1", "/") == "/api/v1"
+    assert join_pattern("/api/v1/", "/users/:id") == "/api/v1/users/:id"
+    assert join_pattern("/api/v1", "users") == "/api/v1/users"
+}
+
+test "all http verbs route cleanly" {
+    let app = App.new()
+    app.get("/ping", { _ => text("pong") })?
+    app.post("/items", { ctx => text("created:${ctx.body_text() ?? ""}", 201) })?
+    app.put("/items/:id", { ctx => text("put:${ctx.param("id") ?? ""}") })?
+    app.patch("/items/:id", { ctx => text("patch:${ctx.param("id") ?? ""}") })?
+    app.delete("/items/:id", { ctx => text("delete:${ctx.param("id") ?? ""}") })?
+    app.options("/items", { _ => halt(204).with_header("Allow", "GET, POST, OPTIONS") })?
+
+    let srv = app.compile()?
+
+    assert body_str(srv.get("/ping")) == "pong"
+    assert srv.call(.Head, "/ping").status == 200
+
+    let r_post = srv.post("/items", "widget")
+    assert r_post.status == 201
+    assert body_str(r_post) == "created:widget"
+
+    assert body_str(srv.put("/items/7", "updated")) == "put:7"
+    assert body_str(srv.patch("/items/7", "partial")) == "patch:7"
+    assert body_str(srv.delete("/items/7")) == "delete:7"
+
+    let r_opt = srv.call(.Options, "/items")
+    assert r_opt.status == 204
+    assert r_opt.header("Allow") == .Some("GET, POST, OPTIONS")
+}
+
+test "named path parameters, percent decoding, typed getters, affixes, and splats" {
+    let app = App.new()
+    app.get("/orgs/:org/repos/:repo", { ctx =>
+        let org = ctx.param("org") ?? ""
+        let repo = ctx.param("repo") ?? ""
+        let raw_repo = ctx.raw_param("repo") ?? ""
+        let all = ctx.params()
+        text("$org/$repo|raw=$raw_repo|n=${all.len()}|pat=${ctx.pattern}")
+    })?
+    app.get("/nums/:u/:i/:flag", { ctx =>
+        let u = ctx.param_u64("u") ?? 0
+        let i = ctx.param_i64("i") ?? 0
+        let f = ctx.param_bool("flag") ?? false
+        text("$u,$i,$f")
+    })?
+    app.get("/reports/:name.json", { ctx =>
+        text("report:${ctx.param("name") ?? ""}")
+    })?
+    app.get("/raw/*", { ctx =>
+        text("splat:${ctx.splat() ?? ""}")
+    })?
+    app.get("/assets/*filepath", { ctx =>
+        text("file:${ctx.param("filepath") ?? ""}")
+    })?
+
+    let srv = app.compile()?
+
+    let r1 = srv.get("/orgs/anomaly/repos/blood%20lang")
+    assert body_str(r1) == "anomaly/blood lang|raw=blood%20lang|n=2|pat=/orgs/:org/repos/:repo"
+
+    assert body_str(srv.get("/nums/42/-9/true")) == "42,-9,true"
+    assert body_str(srv.get("/reports/q4-2026.json")) == "report:q4-2026"
+    assert body_str(srv.get("/raw/a/b/c.txt")) == "splat:a/b/c.txt"
+    assert body_str(srv.get("/assets/js/app.min.js")) == "file:js/app.min.js"
+}
+
+test "query string parsing, repeated keys, typed helpers, and unified lookup" {
+    let app = App.new()
+    app.get("/search", { ctx =>
+        let q = ctx.query("q") ?? ""
+        let page = ctx.query_u64("page") ?? 1
+        let offset = ctx.query_i64("offset") ?? 0
+        let active = ctx.query_bool("active") ?? false
+        let tags = std.text.join(ctx.query_all("tag"), ",")
+        let has_debug = ctx.query("debug").is_some()
+        text("q=$q|page=$page|offset=$offset|active=$active|tags=$tags|debug=$has_debug")
+    })?
+    app.get("/items/:id", { ctx =>
+        // Path param `:id` takes priority over `?id=...` in `ctx.get`.
+        let id = ctx.get("id") ?? ""
+        let mode = ctx.get("mode") ?? ""
+        text("id=$id|mode=$mode")
+    })?
+
+    let srv = app.compile()?
+
+    let r1 = srv.get("/search?q=hello+world&page=3&offset=-5&active=yes&tag=blood&tag=http&debug=")
+    assert body_str(r1) == "q=hello world|page=3|offset=-5|active=true|tags=blood,http|debug=true"
+
+    let r2 = srv.get("/items/99?id=1&mode=full")
+    assert body_str(r2) == "id=99|mode=full"
+}
+
+test "json body decoding, form body, headers, bearer auth, and cookies" {
+    let app = App.new()
+    app.post("/items/:id", { ctx =>
+        let id = ctx.param_u64("id") ?? return halt(400, "invalid id")
+        let payload = try {
+            ctx.json<ItemPayload>()?
+        } catch {
+            std.json.Bad { .. } => return halt(422, "invalid json")
+        }
+        let verbose = ctx.query_bool("verbose") ?? false
+        json(ItemEcho { id, name: payload.name, qty: payload.qty, verbose }, 201)
+    })?
+    app.post("/login", { ctx =>
+        let pairs = ctx.form()
+        let user = http.Form.get_cloned(pairs.view_of(), "user") ?? ""
+        text("user=$user")
+    })?
+    app.get("/whoami", { ctx =>
+        let tok = ctx.bearer() ?? "none"
+        let sess = ctx.cookie("sid") ?? "none"
+        let req_id = ctx.header("X-Request-Id") ?? "none"
+        text("tok=$tok|sid=$sess|rid=$req_id")
+    })?
+
+    let srv = app.compile()?
+
+    let r_ok = srv.post("/items/12?verbose=1", r#"{"name":"blade","qty":3}"#, "Content-Type: application/json\r\n")
+    assert r_ok.status == 201
+    let decoded = std.json.decode<ItemEcho>(body_str(r_ok))?
+    assert decoded == ItemEcho { id: 12, name: "blade", qty: 3, verbose: true }
+
+    assert srv.post("/items/12", "{not-json").status == 422
+    assert srv.post("/items/abc", r#"{"name":"blade","qty":3}"#).status == 400
+
+    let r_form = srv.post("/login", "user=ada+lovelace&role=admin")
+    assert body_str(r_form) == "user=ada lovelace"
+
+    let r_who = srv.get("/whoami", "Authorization: Bearer secret-123\r\nCookie: sid=abc; theme=dark\r\nx-request-id: req-7\r\n")
+    assert body_str(r_who) == "tok=secret-123|sid=abc|rid=req-7"
+}
+
+test "nested scopes group routes under shared prefixes" {
+    let app = App.new()
+    app.scope("/api") { mut api =>
+        api.get("/health", { _ => text("ok") })?
+        api.scope("/v1") { mut v1 =>
+            v1.get("/", { _ => text("v1-root") })?
+            v1.get("/users/:id", { ctx => text("v1-user:${ctx.param("id") ?? ""}") })?
+        }?
+    }?
+    app.get("/top", { _ => text("top") })?
+
+    assert app.len() == 4
+    let srv = app.compile()?
+
+    assert body_str(srv.get("/api/health")) == "ok"
+    assert body_str(srv.get("/api/v1")) == "v1-root"
+    assert body_str(srv.get("/api/v1/users/5")) == "v1-user:5"
+    assert body_str(srv.get("/top")) == "top"
+}
+
+test "custom not_found, method_not_allowed, redirects, html, and halt" {
+    let app = App.new()
+    app.get("/only-get", { _ => text("yes") })?
+    app.get("/old", { _ => redirect("/new") })?
+    app.get("/perm", { _ => redirect("/v2", 301) })?
+    app.get("/secret", { _ => halt(403, "no entry") })?
+    app.get("/page", { _ => html("<h1>hi</h1>") })?
+    app.not_found { ctx => halt(404, "missing:${ctx.path}") }
+    app.method_not_allowed { ctx, allow =>
+        text("nope:${ctx.path}:allow=$allow", 405).with_header("Allow", allow)
+    }
+
+    let srv = app.compile()?
+
+    let r_404 = srv.get("/does/not/exist")
+    assert r_404.status == 404
+    assert body_str(r_404) == "missing:/does/not/exist"
+
+    let r_405 = srv.post("/only-get", "")
+    assert r_405.status == 405
+    assert r_405.header("Allow") == .Some("GET, HEAD")
+    assert body_str(r_405) == "nope:/only-get:allow=GET, HEAD"
+
+    let r_redir = srv.get("/old")
+    assert r_redir.status == 302
+    assert r_redir.header("Location") == .Some("/new")
+
+    let r_perm = srv.get("/perm")
+    assert r_perm.status == 301
+    assert r_perm.header("Location") == .Some("/v2")
+
+    let r_halt = srv.get("/secret")
+    assert r_halt.status == 403
+    assert body_str(r_halt) == "no entry"
+
+    let r_html = srv.get("/page")
+    assert r_html.status == 200
+    assert r_html.content_type == "text/html; charset=utf-8"
+    assert body_str(r_html) == "<h1>hi</h1>"
+}
+
+test "App.call works directly without manual compile" {
+    let app = App.new()
+    app.get("/hi/:name", { ctx => text("hi ${ctx.param("name") ?? ""}") })?
+    let resp = app.call(.Get, "/hi/world")
+    assert resp.status == 200
+    assert body_str(resp) == "hi world"
+}
+
+test "compile detects duplicate and conflicting routes" {
+    let app = App.new()
+    app.get("/users/:id", { _ => text("a") })?
+    app.get("/users/:user_id", { _ => text("b") })?
+    assert (try app.compile()).is_err()
+}
+
+test "example demo app works end to end" {
+    let srv = bloody.example.build_app()?.compile()?
+
+    assert body_str(srv.get("/")).contains("BloodyAPI")
+
+    let r_hello = srv.get("/hello/ada?times=3")
+    let greeting = std.json.decode<bloody.example.Greeting>(body_str(r_hello))?
+    assert greeting == bloody.example.Greeting { message: "Hello, ada!", name: "ada", times: 3 }
+
+    assert body_str(srv.get("/api/v1/health")) == "ok"
+
+    let r_echo = srv.post("/api/v1/echo/42", r#"{"text":"sinatra"}"#)
+    assert r_echo.status == 201
+    let echoed = std.json.decode<bloody.example.EchoResponse>(body_str(r_echo))?
+    assert echoed == bloody.example.EchoResponse { id: 42, echoed: "sinatra" }
+
+    assert body_str(srv.get("/api/v1/files/docs/guide.md")) == "requested file: docs/guide.md"
+
+    let r_404 = srv.get("/nope")
+    assert r_404.status == 404
+    assert body_str(r_404) == "Route not found: /nope\n"
+}
+
+test "App.Layer integrates with pkg/http http.call (native)" {
+    let app = App.new()
+    app.get("/hello/:name", { ctx =>
+        let who = ctx.param("name") ?? "world"
+        let loud = ctx.query_bool("loud") ?? false
+        if loud { text("HELLO $who!") } else { text("hello $who") }
+    })?
+
+    provide { App.Layer(move app) } {
+        assert body_str(http.call(.Get, "/hello/sinatra")) == "hello sinatra"
+        assert body_str(http.call(.Get, "/hello/blood?loud=true")) == "HELLO blood!"
+        assert http.call(.Get, "/unknown").status == 404
+    }
+}

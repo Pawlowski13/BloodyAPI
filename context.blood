@@ -1,0 +1,325 @@
+/// Everything your route handler needs to read from an incoming HTTP request.
+///
+/// Common operations:
+/// - Path params (`/users/:id`):     `ctx.param("id")`, `ctx.param_u64("id")`
+/// - Query string (`?page=2&tag=a`): `ctx.query("page")`, `ctx.query_u64("page")`, `ctx.query_all("tag")`
+/// - Headers & auth:                 `ctx.header("X-Api-Key")`, `ctx.bearer()`, `ctx.cookie("sid")`
+/// - Body:                           `ctx.body_text()`, `ctx.json<MyStruct>()`, `ctx.form()`
+namespace bloody
+
+priv const BEARER_PREFIX: str = "bearer "
+priv const BEARER_PREFIX_LEN: u64 = 7
+
+/// Incoming HTTP request data passed to every route handler.
+pub struct Context {
+    /// HTTP verb (`http.Method.Get`, `.Post`, etc.).
+    pub method: http.Method
+    /// Request path without `?query` (for example `"/users/42"`).
+    pub path: str
+    /// Matched route pattern (for example `"/users/:id"`), or `""` if unmatched.
+    pub pattern: str
+    /// Raw query string after `?` (for example `"page=2&tag=blood"`).
+    pub raw_query: str
+    priv raw_params: Vec<(str, str)>
+    priv queries: Vec<(str, str)>
+    priv headers: Vec<(str, str)>
+    priv body: Vec<u8>
+}
+
+// === Internal parsing & construction helpers ===
+
+priv fn is_ows_byte(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn parse_u64_opt(val: Option<str>) -> Option<u64> {
+    let .Some(s) = val else { return .None }
+    try {
+        Option<u64>.Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+priv fn parse_i64_opt(val: Option<str>) -> Option<i64> {
+    let .Some(s) = val else { return .None }
+    try {
+        Option<i64>.Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+priv fn parse_bool_opt(val: Option<str>) -> Option<bool> {
+    let .Some(raw) = val else { return .None }
+    let s = raw.trim()
+    if s.eq_ignore_ascii_case("true") || s == "1" || s.eq_ignore_ascii_case("yes") || s.eq_ignore_ascii_case("on") {
+        .Some(true)
+    } else if s.eq_ignore_ascii_case("false") || s == "0" || s.eq_ignore_ascii_case("no") || s.eq_ignore_ascii_case("off") {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Parses one `Name: Value` line from `raw[start..eol]`, trimming optional whitespace around `Value`.
+priv fn parse_header_line(raw: [u8], start: u64, eol: u64) -> Option<(str, str)> {
+    let colon = start
+    while colon < eol && raw[colon] != ':' {
+        colon += 1
+    }
+    if colon <= start || colon >= eol {
+        return .None
+    }
+    let v0 = colon + 1
+    while v0 < eol && is_ows_byte(raw[v0]) {
+        v0 += 1
+    }
+    let v1 = eol
+    while v1 > v0 && is_ows_byte(raw[v1 - 1]) {
+        v1 -= 1
+    }
+    let name = try {
+        std.text.from_utf8_slice(raw[start..colon])?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    let val = try {
+        std.text.from_utf8_slice(raw[v0..v1])?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some((move name, move val))
+}
+
+/// Parses CRLF- or LF-delimited HTTP header lines from `raw[start..end]`.
+/// Shared by both live `http.Request` handling and in-memory `CompiledApp.call`.
+priv fn parse_headers(raw: [u8], start: u64, end: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if end > raw.len() {
+        return out
+    }
+    loop (at: u64 = start) {
+        if at >= end { break }
+        let eol = at
+        while eol < end && raw[eol] != '\r' && raw[eol] != '\n' {
+            eol += 1
+        }
+        if parse_header_line(raw, at, eol) is .Some(pair) {
+            out.push(move pair)
+        }
+        let next = eol
+        if next < end && raw[next] == '\r' { next += 1 }
+        if next < end && raw[next] == '\n' { next += 1 }
+        continue(next)
+    }
+    out
+}
+
+/// Plain `priv fn` (not a companion) so sibling `app.blood` can build a `Context`.
+priv fn context_from_parts(
+    method: http.Method,
+    move path: str,
+    pattern: str,
+    move raw_query: str,
+    move raw_params: Vec<(str, str)>,
+    move headers: Vec<(str, str)>,
+    move body: Vec<u8>,
+) -> Context {
+    let queries = if raw_query.is_empty() {
+        []
+    } else {
+        http.Form.parse(raw_query)
+    }
+    Context {
+        method,
+        path: move path,
+        pattern: pattern.clone(),
+        raw_query: move raw_query,
+        raw_params: move raw_params,
+        queries: move queries,
+        headers: move headers,
+        body: move body,
+    }
+}
+
+/// Converts a live `pkg/http` `http.Request` into a `Context`.
+priv fn context_from_request(req: http.Request, pattern: str, param_names: [str]) -> Context {
+    let path_str = std.text.from_utf8_slice(req.path()) ?? ""
+    let query_str = std.text.from_utf8_slice(req.query()) ?? ""
+    let raw_params: Vec<(str, str)> = []
+    for i in 0..req.param_count.to_u64() {
+        let name = if i < param_names.len() { param_names[i].clone() } else { "$i" }
+        let val = req.param(i) ?? ""
+        raw_params.push((move name, move val))
+    }
+    let hspan = req.head.headers
+    let hoff = hspan.off.to_u64()
+    let headers = parse_headers(req.rx.view_of(), hoff, hoff + hspan.len.to_u64())
+    let body_slice = req.body_bytes()
+    let body: Vec<u8> = Vec.with_capacity(body_slice.len())
+    for i in 0..body_slice.len() {
+        body.push(body_slice[i])
+    }
+    context_from_parts(
+        req.method(),
+        move path_str,
+        pattern,
+        move query_str,
+        move raw_params,
+        move headers,
+        move body,
+    )
+}
+
+// === Path parameters (`/users/:id`, `/files/*`) ===
+
+/// Returns a percent-decoded path parameter by name (e.g. `ctx.param("id")`).
+/// Use `??` for a fallback: `let id = ctx.param("id") ?? "0"`.
+pub fn Context.param(ctx: Context, name: str) -> Option<str> {
+    let .Some(raw) = ctx.raw_param(name) else { return .None }
+    .Some(decode_percent(raw))
+}
+
+/// Returns the raw (non-percent-decoded) path parameter by name.
+pub fn Context.raw_param(ctx: Context, name: str) -> Option<str> {
+    for i in 0..ctx.raw_params.len() {
+        if ctx.raw_params[i].0 == name {
+            return .Some(ctx.raw_params[i].1.clone())
+        }
+    }
+    .None
+}
+
+/// Shortcut for bare wildcard routes like `/files/*` (same as `ctx.param("splat")`).
+pub fn Context.splat(ctx: Context) -> Option<str> {
+    ctx.param("splat")
+}
+
+/// Reads path parameter `name` as a `u64`, returning `.None` if missing or not a valid number.
+pub fn Context.param_u64(ctx: Context, name: str) -> Option<u64> {
+    parse_u64_opt(ctx.param(name))
+}
+
+/// Reads path parameter `name` as an `i64`, returning `.None` if missing or not a valid number.
+pub fn Context.param_i64(ctx: Context, name: str) -> Option<i64> {
+    parse_i64_opt(ctx.param(name))
+}
+
+/// Reads path parameter `name` as a `bool` (`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`).
+pub fn Context.param_bool(ctx: Context, name: str) -> Option<bool> {
+    parse_bool_opt(ctx.param(name))
+}
+
+/// Returns all captured path parameters as a `Map<str, str>` (percent-decoded).
+pub fn Context.params(ctx: Context) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for i in 0..ctx.raw_params.len() {
+        out.insert(ctx.raw_params[i].0.clone(), decode_percent(ctx.raw_params[i].1))
+    }
+    out
+}
+
+// === Query string parameters (`?page=2&tag=a&tag=b`) ===
+
+/// Returns the first decoded value for query key `name`.
+/// Use `??` for a default: `let q = ctx.query("q") ?? ""`.
+pub fn Context.query(ctx: Context, name: str) -> Option<str> {
+    http.Form.get_cloned(ctx.queries.view_of(), name)
+}
+
+/// Returns all decoded values for a repeated query key (e.g. `?tag=a&tag=b` -> `["a", "b"]`).
+pub fn Context.query_all(ctx: Context, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..ctx.queries.len() {
+        if ctx.queries[i].0 == name {
+            out.push(ctx.queries[i].1.clone())
+        }
+    }
+    out
+}
+
+/// Reads query parameter `name` as a `u64`, returning `.None` if missing or invalid.
+pub fn Context.query_u64(ctx: Context, name: str) -> Option<u64> {
+    parse_u64_opt(ctx.query(name))
+}
+
+/// Reads query parameter `name` as an `i64`, returning `.None` if missing or invalid.
+pub fn Context.query_i64(ctx: Context, name: str) -> Option<i64> {
+    parse_i64_opt(ctx.query(name))
+}
+
+/// Reads query parameter `name` as a `bool` (`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`).
+pub fn Context.query_bool(ctx: Context, name: str) -> Option<bool> {
+    parse_bool_opt(ctx.query(name))
+}
+
+/// Returns all parsed `(key, value)` query pairs in order.
+pub fn Context.queries(ctx: Context) -> Vec<(str, str)> {
+    ctx.queries.clone()
+}
+
+/// Unified lookup: checks path params first, then falls back to the query string.
+pub fn Context.get(ctx: Context, name: str) -> Option<str> {
+    if ctx.param(name) is .Some(v) { .Some(v) } else { ctx.query(name) }
+}
+
+// === Headers, auth, and cookies ===
+
+/// Returns the first request header matching `name` (ASCII case-insensitive).
+pub fn Context.header(ctx: Context, name: str) -> Option<str> {
+    for i in 0..ctx.headers.len() {
+        if ctx.headers[i].0.eq_ignore_ascii_case(name) {
+            return .Some(ctx.headers[i].1.clone())
+        }
+    }
+    .None
+}
+
+/// Extracts `<token>` from an `Authorization: Bearer <token>` header.
+pub fn Context.bearer(ctx: Context) -> Option<str> {
+    let .Some(auth) = ctx.header("authorization") else { return .None }
+    let trimmed = auth.trim()
+    if trimmed.len() <= BEARER_PREFIX_LEN || !trimmed[0..BEARER_PREFIX_LEN].eq_ignore_ascii_case(BEARER_PREFIX) {
+        return .None
+    }
+    let token = trimmed[BEARER_PREFIX_LEN..trimmed.len()].trim()
+    if token.is_empty() { .None } else { .Some(token) }
+}
+
+/// Reads the named cookie from the `Cookie` header.
+pub fn Context.cookie(ctx: Context, name: str) -> Option<str> {
+    let .Some(hdr) = ctx.header("cookie") else { return .None }
+    http.Cookie.get(hdr, name)
+}
+
+// === Request body ===
+
+/// Borrows the raw request body bytes.
+pub fn Context.body_bytes(ctx: Context) -> [u8] from { ctx } {
+    ctx.body.view_of()
+}
+
+/// Returns the request body as UTF-8 text, or `.None` if it is not valid UTF-8.
+pub fn Context.body_text(ctx: Context) -> Option<str> {
+    try {
+        Option<str>.Some(std.text.from_utf8_slice(ctx.body.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+/// Parses an `application/x-www-form-urlencoded` body into `(key, value)` pairs.
+/// Tip: look up a field with `http.Form.get_cloned(ctx.form().view_of(), "user")`.
+pub fn Context.form(ctx: Context) -> Vec<(str, str)> {
+    let .Some(text) = ctx.body_text() else { return [] }
+    http.Form.parse(text)
+}
+
+/// Decodes a JSON request body into type `T` (marked `@derive(std.Json)`).
+pub fn Context.json<T: std.Json>(ctx: Context) -> T fails { std.json.Bad } {
+    let .Some(text) = ctx.body_text() else {
+        fail std.json.Bad { at: 0, expected: "utf-8", found: .Other }
+    }
+    std.json.decode<T>(text)?
+}
